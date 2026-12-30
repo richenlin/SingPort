@@ -85,13 +85,14 @@ async fn verify_route(
     url: &str,
     password: Option<&str>,
 ) -> Result<(), EngineError> {
+    let timeout = Duration::from_secs(5);
     let network_error = |_: reqwest::Error| {
         EngineError::Network("经本地代理的连通性检查失败，请检查网络或更换节点".to_owned())
     };
     let mut client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5));
+        .timeout(timeout);
     if let Some(port) = port {
         let proxy =
             reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(network_error)?;
@@ -106,8 +107,8 @@ async fn verify_route(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() {
-                EngineError::Timeout(Duration::from_secs(5))
+            if e.is_timeout() && port.is_some() {
+                EngineError::Timeout(timeout)
             } else {
                 network_error(e)
             }
