@@ -1,3 +1,4 @@
+import { defaultPacUrl, validPacUrl } from "./settings";
 /**
  * The single door between the UI and the backend.
  *
@@ -10,6 +11,7 @@
  *    labelled in the header; it never pretends to touch the system.
  */
 
+import { forwardingError } from "./forwarding";
 import { invoke } from "@tauri-apps/api/core";
 import { readStorage, removeStorage, writeStorage } from "./storage";
 import type {
@@ -20,6 +22,7 @@ import type {
   LatencyResult,
   LogEntry,
   NodeView,
+  PortForwarding,
   RuleView,
   RuleApplication,
   SettingsGroupId,
@@ -41,7 +44,12 @@ export interface Backend {
   readonly kind: "tauri" | "mock";
   snapshot(): Promise<AppSnapshot>;
   version(): Promise<VersionInfo>;
-  connect(profileId: string, mode: TakeoverMode, policy: RoutingPolicy): Promise<AppSnapshot>;
+  connect(
+    profileId: string,
+    mode: TakeoverMode,
+    policy: RoutingPolicy,
+    allowTunGlobalFallback?: boolean,
+  ): Promise<AppSnapshot>;
   disconnect(): Promise<AppSnapshot>;
   lanCredentials(): Promise<{ username: string; password: string }>;
   switchNode(profileId: string): Promise<AppSnapshot>;
@@ -73,6 +81,7 @@ export interface Backend {
   installCore(kind: CoreKind, url?: string, sha256?: string): Promise<CoreStatus>;
   rules(): Promise<RuleView[]>;
   pickRuleApplications(): Promise<RuleApplication[]>;
+  deployTun(): Promise<void>;
   addRule(kind: string, value: string, action: string, applications: RuleApplication[]): Promise<RuleView[]>;
   updateRule(id: string, kind: string, value: string, action: string, applications: RuleApplication[]): Promise<RuleView[]>;
   setRuleEnabled(id: string, enabled: boolean): Promise<RuleView[]>;
@@ -110,8 +119,8 @@ const tauriBackend: Backend = {
   installUpdate: (expectedVersion) => invoke("app_install_update", { expectedVersion }),
   snapshot: () => invoke<AppSnapshot>("app_snapshot"),
   version: () => invoke<VersionInfo>("app_version"),
-  connect: (profileId, mode, policy) =>
-    invoke<AppSnapshot>("session_connect", { request: { profileId, mode, policy } }),
+  connect: (profileId, mode, policy, allowTunGlobalFallback) =>
+    invoke<AppSnapshot>("session_connect", { request: { profileId, mode, policy, allowTunGlobalFallback } }),
   disconnect: () => invoke<AppSnapshot>("session_disconnect"),
   lanCredentials: () => invoke("session_lan_credentials"),
   switchNode: (profileId) => invoke<AppSnapshot>("session_switch", { profileId }),
@@ -129,16 +138,13 @@ const tauriBackend: Backend = {
   refreshSubscription: (id) => invoke("subscription_update", { id }),
   removeSubscription: (id) => invoke<void>("subscription_remove", { id }),
   setSubscriptionEnabled: (id, enabled) => invoke<void>("subscription_set_enabled", { id, enabled }),
-  saveSettings: async (patches) => {
-    await invoke("settings_update", { patches });
-    const snapshot = await tauriBackend.snapshot();
-    return snapshot.settings;
-  },
+  saveSettings: (patches) => invoke<SettingsView>("settings_update", { patches }),
   resetSettings: () => invoke<SettingsView>("settings_reset"),
   cores: () => invoke<CoreStatus[]>("cores_probe"),
   installCore: (kind, url, sha256) => invoke<CoreStatus>("cores_install", { kind, url, sha256 }),
   rules: () => invoke<RuleView[]>("rules_list"),
   pickRuleApplications: () => invoke<RuleApplication[]>("rule_pick_applications"),
+  deployTun: () => invoke<void>("tun_deploy"),
   addRule: (kind, value, action, applications) => invoke<RuleView[]>("rule_add", { kind, value, action, applications }),
   updateRule: (id, kind, value, action, applications) => invoke<RuleView[]>("rule_update", { id, kind, value, action, applications }),
   setRuleEnabled: (id, enabled) => invoke<RuleView[]>("rule_set_enabled", { id, enabled }),
@@ -149,7 +155,7 @@ const tauriBackend: Backend = {
 
 const FIELD_NAMES: Record<string, string> = {
   mixedPort: "本地混合端口",
-  intervalHours: "更新间隔",
+  intervalHours: "PAC 规则自动更新间隔",
   concurrency: "并发数",
   timeoutSecs: "超时秒数",
   tunMtu: "TUN MTU",
@@ -183,6 +189,7 @@ function validateSettingsPatch(patch: SettingsPatch): void {
       }
       break;
     case "subscription":
+      if ("pacUrl" in values && !validPacUrl(String(values.pacUrl))) invalid("PAC 规则订阅地址无效");
       number("intervalHours", 1, 168);
       number("concurrency", 1, 16);
       number("timeoutSecs", 1, 120);
@@ -213,6 +220,12 @@ const uuid = (): string =>
 
 const iso = (offsetMs = 0): string => new Date(Date.now() + offsetMs).toISOString();
 
+// Preview a compatible helper by default.
+// `?tunRules=0` hides the rule option for TUN: the shape of a platform without it.
+const PREVIEW_TUN_RULE_ROUTING = new URLSearchParams(window.location.search).get("tunRules") !== "0";
+const TUN_FALLBACK_WARNING =
+  "TUN 规则分流不可用，已按你的选择改用全局代理：当前平台尚未开放 TUN 规则分流。可改用 TUN + 全局代理，或系统代理 + 规则";
+
 function seedNodes(): NodeView[] {
   const nodes: NodeView[] = [];
   const base = Date.now();
@@ -232,7 +245,7 @@ function seedNodes(): NodeView[] {
       subscriptionName: index < 5 ? "Tokyo Relay" : index < 10 ? "Hong Kong Edge" : undefined,
       tags: index % 3 === 0 ? ["工作"] : index % 4 === 0 ? ["流媒体"] : [],
       favorite: index < 3,
-      core: protocol === "vless" && index % 7 === 0 ? "xray" : "sing-box",
+      core: "sing-box" as const,
       latency: {
         ms: latency,
         method: "tcp",
@@ -313,13 +326,9 @@ const defaultSettings = (): SettingsView => ({
   },
   inbound: {
     mixedPort: 0,
-    dokodemoListenPort: 0,
-    dokodemoAddress: "",
-    dokodemoTargetPort: 0,
     allowLan: false,
     lanBind: "",
     bypassLocal: true,
-    bypassExtra: "",
     tunEnabled: false,
   },
   routing: {
@@ -331,16 +340,17 @@ const defaultSettings = (): SettingsView => ({
     fakeIp: false,
   },
   subscription: {
+    pacUrl: defaultPacUrl,
     intervalHours: 12,
     updateOnStart: false,
-    concurrency: 8,
+    concurrency: 4,
     timeoutSecs: 10,
-    userAgent: "v2rayR/<ver>",
+    userAgent: "Singport/<ver>",
     keepRemovedNodes: false,
   },
   appearance: { theme: "system", language: "system", compact: false, reduceMotion: false },
   advanced: {
-    coreOverride: "auto",
+    portForwarding: { enabled: false, rules: [] },
     logLevel: "warn",
     tunMtu: 1500,
     sniffing: true,
@@ -351,6 +361,7 @@ const defaultSettings = (): SettingsView => ({
 });
 
 interface MockState {
+  tunPolicy?: RoutingPolicy;
   nodes: NodeView[];
   subscriptions: SubscriptionView[];
   settings: SettingsView;
@@ -366,7 +377,7 @@ interface MockState {
   connectingUntil?: number;
 }
 
-const STORAGE_KEY = "v2rayr.preview.v1";
+const STORAGE_KEY = "singport.preview.v1";
 
 function seedState(): MockState {
   return {
@@ -387,29 +398,17 @@ function seedState(): MockState {
         kind: "sing-box",
         installed: true,
         version: "1.11.3",
-        path: "/Applications/v2rayR.app/Contents/Resources/cores/sing-box",
-        protocols: ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "naive"],
-      },
-      {
-        kind: "xray",
-        installed: true,
-        version: "1.8.24",
-        path: "/Applications/v2rayR.app/Contents/Resources/cores/xray",
-        protocols: ["vless", "vmess", "trojan", "shadowsocks", "wireguard"],
-      },
-      {
-        kind: "mihomo",
-        installed: false,
-        protocols: ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic"],
+        path: "/Applications/Singport.app/Contents/Resources/cores/sing-box",
+        protocols: ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria2", "tuic", "anytls", "naive", "wireguard"],
       },
     ],
     rules: [
       { id: "r1", kind: "domain-suffix", value: "company.internal", action: "direct", enabled: true, position: 0 },
-      { id: "r2", kind: "geosite", value: "category-ads-all", action: "block", enabled: true, position: 1 },
+      { id: "r2", kind: "geo-site", value: "category-ads-all", action: "block", enabled: true, position: 1 },
     ],
     logs: [
-      { seq: 1, ts: Date.now() - 90_000, level: "info", target: "app", message: `v2rayR ${import.meta.env.VITE_APP_VERSION} 预览环境已就绪` },
-      { seq: 2, ts: Date.now() - 60_000, level: "info", target: "cores", message: "检测到 sing-box 1.11.3 / Xray 1.8.24" },
+      { seq: 1, ts: Date.now() - 90_000, level: "info", target: "app", message: `Singport ${import.meta.env.VITE_APP_VERSION} 预览环境已就绪` },
+      { seq: 2, ts: Date.now() - 60_000, level: "info", target: "cores", message: "检测到 sing-box 1.11.3" },
       { seq: 3, ts: Date.now() - 30_000, level: "warn", target: "subscription", message: "「自建节点」上次更新失败，保留旧节点" },
     ],
     seq: 3,
@@ -423,6 +422,14 @@ function loadState(): MockState {
     if (!raw) return seedState();
     const parsed = JSON.parse(raw) as Partial<MockState>;
     const seed = seedState();
+    const inbound = { ...seed.settings.inbound, ...parsed.settings?.inbound } as SettingsView["inbound"] & {
+      dokodemoListenPort?: number; dokodemoAddress?: string; dokodemoTargetPort?: number;
+    };
+    const { dokodemoListenPort: listenPort = 0, dokodemoAddress: address = "", dokodemoTargetPort: targetPort = 0, ...currentInbound } = inbound;
+    const advanced = { ...seed.settings.advanced, ...parsed.settings?.advanced };
+    if (!parsed.settings?.advanced?.portForwarding && (listenPort || address || targetPort)) {
+      advanced.portForwarding = { enabled: !!listenPort, rules: [{ listenPort, address, targetPort, policy: "follow" }] };
+    }
     return {
       ...seed,
       ...parsed,
@@ -430,11 +437,11 @@ function loadState(): MockState {
         ...seed.settings,
         ...parsed.settings,
         startup: { ...seed.settings.startup, ...parsed.settings?.startup },
-        inbound: { ...seed.settings.inbound, ...parsed.settings?.inbound },
+        inbound: currentInbound,
         routing: { ...seed.settings.routing, ...parsed.settings?.routing },
         subscription: { ...seed.settings.subscription, ...parsed.settings?.subscription },
         appearance: { ...seed.settings.appearance, ...parsed.settings?.appearance },
-        advanced: { ...seed.settings.advanced, ...parsed.settings?.advanced },
+        advanced,
       },
       rules: parsed.rules ?? seed.rules,
       cores: seed.cores,
@@ -521,17 +528,33 @@ function snapshot(): AppSnapshot {
     state.connection.apiPort = undefined;
   }
   const active = state.nodes.find((node) => node.id === state.connection.profileId);
+  // A TUN session that fell back to Global reports it; a disconnected inlet
+  // still shows the policy that was selected for it.
+  const actualPolicy = state.connection.policy;
+  // Rule and direct policies append one node probe after connecting, and only
+  // a sing-box node has the probe inbound.
+  const nodeProbe =
+    active?.core === "sing-box" && state.connection.phase === "connected" && actualPolicy !== "global"
+      ? active.protocol === "tuic"
+        ? { status: "unavailable" as const, detail: "节点探测超时", at: iso(-2_000) }
+        : { status: "ok" as const, latencyMs: active.latency?.ms ?? 60, at: iso(-2_000) }
+      : undefined;
   return {
     version: {
       appVersion: import.meta.env.VITE_APP_VERSION,
-      apiVersion: 1,
-      settingsSchema: 1,
+      apiVersion: 4,
+      settingsSchema: 5,
       dbSchema: 1,
       commit: "preview",
     },
-    connection: { ...state.connection, policy: state.connection.mode === "tun" ? "global" : state.connection.policy, lan: state.connection.phase === "connected" && state.settings.inbound.allowLan
+    connection: { ...state.connection, policy: actualPolicy, nodeProbe, lan: state.connection.phase === "connected" && state.settings.inbound.allowLan
       ? { address: state.settings.inbound.lanBind ?? "", socksPort: 10818, httpPort: 10818 }
       : undefined },
+    systemProxyAvailable: true,
+    tunAvailable: true,
+    tunSupported: true,
+    tunDeployable: false,
+    tunRuleRouting: PREVIEW_TUN_RULE_ROUTING,
     settings: structuredClone(state.settings),
     activeNode: active,
     nodes: structuredClone(state.nodes),
@@ -542,7 +565,7 @@ function snapshot(): AppSnapshot {
       {
         code: "core_missing",
         key: "error.core_missing",
-        detail: "mihomo 未安装，选择 mihomo 内核的节点会提示安装路径",
+        detail: "未找到可用的代理内核，请在设置中安装或指定内核路径",
         retryable: false,
       },
     ],
@@ -573,12 +596,22 @@ const mockBackend: Backend = {
     return snapshot();
   },
   version: async () => snapshot().version,
-  connect: async (profileId, mode, policy) => {
+  connect: async (profileId, mode, policy, allowTunGlobalFallback = false) => {
     const node = requireNode(profileId);
+    if (mode === "tun" && state.settings.advanced.portForwarding.enabled) {
+      throw { code: "config_invalid", key: "error.config_invalid", detail: "端口转发与 TUN 不能同时使用", retryable: false };
+    }
+    if (state.connection.phase === "connected" && mode === "tun") {
+      if (policy === "direct") throw { code: "config_invalid", key: "error.config_invalid", retryable: false };
+      if (policy === "rule" && !PREVIEW_TUN_RULE_ROUTING && !allowTunGlobalFallback) {
+        throw { code: "tun_rules_unsupported", key: "error.tun_rules_unsupported", retryable: false };
+      }
+    }
     state.connection = {
       phase: "connecting",
       mode,
-      policy: mode === "tun" ? state.connection.policy : policy,
+      policy,
+      requestedPolicy: policy,
       profileId: node.id,
       profileRemark: node.remark,
       core: node.core,
@@ -589,27 +622,64 @@ const mockBackend: Backend = {
     persist();
     await wait(900);
     if (mode === "tun") {
+      // Mirror the session preflight: TUN + rule needs consent to fall back to
+      // Global, and TUN + direct is refused outright.
+      if (policy === "direct") {
+        state.connection = {
+          ...state.connection,
+          phase: "failed",
+          takeoverApplied: false,
+          error: {
+            code: "config_invalid",
+            key: "error.config_invalid",
+            detail: "TUN 不支持全部直连：接管后的流量只有“经节点”一种出口，其余目标不接管。需要全部直连请改用系统代理或手动端口。",
+            retryable: false,
+          },
+        };
+        log("error", "session", "TUN 不支持全部直连，连接已拒绝");
+        persist();
+        throw state.connection.error;
+      }
+      if (policy === "rule" && !PREVIEW_TUN_RULE_ROUTING && !allowTunGlobalFallback) {
+        state.connection = {
+          ...state.connection,
+          phase: "failed",
+          takeoverApplied: false,
+          error: {
+            code: "tun_rules_unsupported",
+            key: "error.tun_rules_unsupported",
+            detail: "当前平台尚未开放 TUN 规则分流",
+            retryable: false,
+          },
+        };
+        log("error", "session", "TUN 规则分流不受支持，连接已拒绝");
+        persist();
+        throw state.connection.error;
+      }
+      const fallback = policy === "rule" && !PREVIEW_TUN_RULE_ROUTING;
+      if (!fallback) state.tunPolicy = policy;
       state.connection = {
         ...state.connection,
-        phase: "failed",
-        takeoverApplied: false,
-        takeoverError: "TUN 模式需要授权特权 helper；预览环境无法完成授权。",
-        error: {
-          code: "permission_denied",
-          key: "error.permission_denied",
-          detail: "TUN 需要以 root 运行的 helper 创建虚拟网卡；预览环境未接通，可改用系统代理或 PAC。",
-          retryable: false,
-        },
+        phase: "connected",
+        startedAt: iso(),
+        takeoverApplied: true,
+        requestedPolicy: policy,
+        policy: fallback ? "global" : policy,
+        routingWarnings: fallback ? [TUN_FALLBACK_WARNING] : [],
       };
-      log("error", "session", "TUN 接管失败，内核已停止");
+      node.lastUsedAt = iso();
+      log("info", "session", fallback ? "TUN 规则分流不可用，已按你的选择改用全局代理" : `已连接 ${node.remark}（TUN）`);
       persist();
-      throw state.connection.error;
+      return snapshot();
     }
+    state.settings.routing.policy = policy;
     state.connection = {
       ...state.connection,
       phase: "connected",
       startedAt: iso(),
       takeoverApplied: mode !== "manual",
+      requestedPolicy: policy,
+      routingWarnings: [],
     };
     node.lastUsedAt = iso();
     log("info", "session", `已连接 ${node.remark}（${node.core}）`);
@@ -618,7 +688,7 @@ const mockBackend: Backend = {
   },
   lanCredentials: async () => {
     if (!snapshot().connection.lan) throw new Error("No active LAN proxy");
-    return { username: "v2rayr", password: "preview-only" };
+    return { username: "singport", password: "preview-only" };
   },
   disconnect: async () => {
     state.connection = { ...state.connection, phase: "disconnecting" };
@@ -633,6 +703,9 @@ const mockBackend: Backend = {
       profileRemark: undefined,
       core: undefined,
       startedAt: undefined,
+      policy: state.connection.mode === "tun" ? state.tunPolicy ?? "global" : state.settings.routing.policy,
+      requestedPolicy: undefined,
+      routingWarnings: undefined,
     };
     log("info", "session", "已断开，系统代理已恢复");
     persist();
@@ -651,37 +724,39 @@ const mockBackend: Backend = {
     return snapshot();
   },
   setPolicy: async (policy) => {
-    if (state.connection.mode === "tun") return snapshot();
-    state.settings.routing.policy = policy;
+    // Same preflight as a connect: TUN has no direct policy, and a running
+    // session is replaced instead of patched.
+    if (state.connection.mode === "tun" && policy === "direct") {
+      throw {
+        code: "config_invalid",
+        key: "error.config_invalid",
+        detail: "TUN 不支持全部直连：接管后的流量只有“经节点”一种出口，其余目标不接管。需要全部直连请改用系统代理或手动端口。",
+        retryable: false,
+      };
+    }
+    if (state.connection.mode === "tun" && state.connection.phase === "connected") {
+      return mockBackend.connect(state.connection.profileId ?? "", "tun", policy);
+    }
+    if (state.connection.mode === "tun") state.tunPolicy = policy;
+    else state.settings.routing.policy = policy;
     if (state.connection.phase === "connected") {
-      state.connection = { ...state.connection, phase: "connecting", policy };
+      state.connection = { ...state.connection, phase: "connecting", policy, requestedPolicy: policy };
       await wait(420);
-      state.connection = { ...state.connection, phase: "connected", startedAt: iso() };
+      state.connection = { ...state.connection, phase: "connected", startedAt: iso(), routingWarnings: [] };
     } else {
-      state.connection = { ...state.connection, policy };
+      state.connection = { ...state.connection, policy, requestedPolicy: policy };
     }
     persist();
     return snapshot();
   },
   setMode: async (mode) => {
+    const policy = mode === "tun" ? state.tunPolicy ?? "global" : state.settings.routing.policy;
     if (state.connection.phase === "connected") {
-      state.connection = { ...state.connection, mode };
-    } else {
-      state.connection = {
-        ...state.connection,
-        mode,
-        phase: "disconnected",
-        inboundPort: undefined,
-        apiPort: undefined,
-        takeoverError: undefined,
-        error: undefined,
-      };
+      return mockBackend.connect(state.connection.profileId ?? "", mode, policy);
     }
-    if (state.connection.phase === "connected") {
-      state.connection = { ...state.connection, phase: "connecting" };
-      await wait(520);
-      state.connection = { ...state.connection, phase: "connected", takeoverApplied: mode !== "manual" };
-    }
+    state.connection = {
+      phase: "disconnected", mode, policy, requestedPolicy: policy, takeoverApplied: false,
+    };
     persist();
     return snapshot();
   },
@@ -731,8 +806,12 @@ const mockBackend: Backend = {
         continue;
       }
       const scheme = match[1].toLowerCase();
-      const protocol = scheme === "http-proxy" || scheme === "https-proxy" ? "http" : scheme === "socks5" ? "socks" : scheme;
-      if (!["vless", "vmess", "trojan", "ss", "shadowsocks", "hysteria2", "hy2", "tuic", "anytls", "naive", "http", "socks"].includes(protocol)) {
+      const aliases: Record<string, string> = {
+        "http-proxy": "http", "https-proxy": "http", socks4: "socks", socks5: "socks",
+        "trojan-go": "trojan", "naive+https": "naive", "naive+quic": "naive", wg: "wireguard",
+      };
+      const protocol = aliases[scheme] ?? scheme;
+      if (!["vless", "vmess", "trojan", "ss", "shadowsocks", "hysteria2", "hy2", "tuic", "anytls", "naive", "http", "socks", "wireguard"].includes(protocol)) {
         failures.push({
           source: `${protocol}://…`,
           error: { code: "unsupported_scheme", key: "error.unsupported_scheme", detail: protocol, retryable: false },
@@ -757,7 +836,7 @@ const mockBackend: Backend = {
         tls: protocol === "http" ? scheme === "https-proxy" : !["ss", "shadowsocks", "socks"].includes(protocol),
         tags: [],
         favorite: false,
-        core: protocol === "vless" ? "xray" : "sing-box",
+        core: "sing-box" as const,
       };
       state.nodes.unshift(node);
       added.push(node);
@@ -783,7 +862,7 @@ const mockBackend: Backend = {
           urlHost: host,
           enabled: true,
           autoUpdate: true,
-          intervalHours: state.settings.subscription.intervalHours,
+          intervalHours: 12,
           nodeCount: 0,
           format: "links",
         });
@@ -797,7 +876,7 @@ const mockBackend: Backend = {
     const targets = ids.length ? state.nodes.filter((node) => ids.includes(node.id)) : state.nodes;
     const results: LatencyResult[] = [];
     const queue = [...targets];
-    const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+    const workers = Array.from({ length: Math.min(state.settings.subscription.concurrency, queue.length) }, async () => {
       for (;;) {
         const node = queue.shift();
         if (!node) return;
@@ -842,10 +921,10 @@ const mockBackend: Backend = {
       urlHost: host,
       enabled: true,
       autoUpdate: true,
-      intervalHours: state.settings.subscription.intervalHours,
+      intervalHours: 12,
       nodeCount: added,
       lastUpdatedAt: iso(),
-      nextUpdateAt: iso(state.settings.subscription.intervalHours * 3600_000),
+      nextUpdateAt: iso(12 * 3600_000),
       format: "links",
     };
     state.subscriptions.unshift(subscription);
@@ -894,6 +973,12 @@ const mockBackend: Backend = {
     persist();
   },
   saveSettings: async (patches) => {
+    const forwarding = patches.find(p => p.group === "advanced")?.values.portForwarding as PortForwarding | undefined;
+    const next = forwarding ?? state.settings.advanced.portForwarding;
+    const mixed = Number(patches.find(p => p.group === "inbound")?.values.mixedPort ?? state.settings.inbound.mixedPort);
+    if (forwardingError(next, mixed) || (next.enabled && state.connection.phase === "connected" && state.connection.mode === "tun")) {
+      throw { code: "invalid_value", key: "error.invalid_value", detail: "请检查端口转发配置及 TUN 状态", retryable: false };
+    }
     for (const patch of patches) {
       // Mirror `Settings::validate` in crates/app: the preview must fail the
       // same input the real backend rejects, or it teaches the wrong thing.
@@ -940,6 +1025,9 @@ const mockBackend: Backend = {
     return state.rules.map((rule) => ({ ...rule }));
   },
   pickRuleApplications: async () => [],
+  deployTun: async () => {
+    throw { code: "unsupported", key: "error.unsupported", detail: "仅桌面应用支持安装 TUN 组件", retryable: false };
+  },
   addRule: async (kind, value, action, applications) => {
     await wait(60);
     const trimmed = value.trim();
@@ -979,11 +1067,11 @@ const mockBackend: Backend = {
 
   logs: async (limit) => state.logs.slice(-limit),
   paths: async () => ({
-    root: "~/Library/Application Support/v2rayR",
-    database: "~/Library/Application Support/v2rayR/data/v2rayr.sqlite3",
-    settings: "~/Library/Application Support/v2rayR/config/settings.json",
-    logs: "~/Library/Application Support/v2rayR/logs",
-    cores: "~/Library/Application Support/v2rayR/data/cores",
+    root: "~/Library/Application Support/Singport",
+    database: "~/Library/Application Support/Singport/data/singport.sqlite3",
+    settings: "~/Library/Application Support/Singport/config/settings.json",
+    logs: "~/Library/Application Support/Singport/logs",
+    cores: "~/Library/Application Support/Singport/data/cores",
   }),
 };
 

@@ -21,7 +21,7 @@ function workspaceVersion(): string {
 // script and stylesheet; strip it so the bundled UI loads from the custom
 // protocol as a same-origin document.
 const stripCrossOrigin = {
-  name: "v2rayr-strip-crossorigin",
+  name: "singport-strip-crossorigin",
   transformIndexHtml: (html: string) => html.replace(/\s+crossorigin(?:="[^"]*")?/g, ""),
 };
 

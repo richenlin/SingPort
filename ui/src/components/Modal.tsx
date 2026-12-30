@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import { useT } from "../store";
 
@@ -53,5 +53,38 @@ export function Modal({ title, subtitle, children, footer, onClose }: ModalProps
         {footer ? <div className="modal-foot">{footer}</div> : null}
       </div>
     </div>
+  );
+}
+
+// Use an in-app confirmation instead of the webview's injected native dialogs.
+export function ConfirmDialog({ message, action, onDismiss, onConfirm }: {
+  message: string;
+  action: string;
+  onDismiss: () => void;
+  onConfirm: () => void;
+}) {
+  const t = useT();
+  const ref = useRef<HTMLDialogElement>(null);
+  const description = useId();
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog ref={ref} className="modal confirm-dialog" aria-label={action} aria-describedby={description}
+      onCancel={onDismiss} onClick={event => {
+        if (event.target === event.currentTarget) onDismiss();
+      }}>
+      <div className="modal-body" id={description}>{message}</div>
+      <div className="modal-foot">
+        <button type="button" className="btn btn-outline" onClick={onDismiss}>{t("common.cancel")}</button>
+        <button type="button" className="btn btn-outline prefs-danger" onClick={() => {
+          onDismiss();
+          onConfirm();
+        }}>{action}</button>
+      </div>
+    </dialog>
   );
 }

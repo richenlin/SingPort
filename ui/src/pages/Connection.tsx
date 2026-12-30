@@ -4,8 +4,8 @@ import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { Sparkline } from "../components/Sparkline";
 import { SearchInput } from "../components/Controls";
-import { bytes, clock, latencyTone, protocolLabel, rate, transportLabel } from "../lib/format";
-import { useLang, useStore, useT } from "../store";
+import { bytes, latencyTone, protocolLabel, rate, transportLabel } from "../lib/format";
+import { useStore, useT } from "../store";
 import type { ConnectionState, NodeView, RoutingPolicy, TakeoverMode } from "../lib/types";
 
 /** Circuit-board motif on the status card, drawn once. */
@@ -48,11 +48,32 @@ function phaseHeadline(t: (key: string) => string, phase: string): string {
   }
 }
 
-function phaseSub(t: (key: string) => string, phase: string, mode: TakeoverMode): string {
-  if (phase === "connected" && mode === "manual") return t("connection.takeoverManual");
+function phaseSub(
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  phase: string,
+  mode: TakeoverMode,
+  policy: RoutingPolicy,
+  inboundPort?: number,
+): string {
+  if (phase === "connected") {
+    if (mode === "manual") {
+      return inboundPort !== undefined
+        ? `${t("connection.sub.manual", { port: inboundPort })}${t(`connection.sub.policy.${policy}`)}`
+        : t("connection.takeoverManual");
+    }
+    if (mode === "tun") {
+      return t(policy === "rule" ? "connection.sub.tunRule" : "connection.sub.tunGlobal");
+    }
+    switch (policy) {
+      case "global":
+        return t("connection.sub.systemGlobal");
+      case "direct":
+        return t("connection.sub.systemDirect");
+      default:
+        return t("connection.sub.systemRule");
+    }
+  }
   switch (phase) {
-    case "connected":
-      return t("connection.connectedSub");
     case "connecting":
       return t("connection.connectingSub");
     case "failed":
@@ -92,12 +113,12 @@ function TrafficPanel() {
   const down = rate(traffic?.downBps ?? 0);
   const up = rate(traffic?.upBps ?? 0);
   return (
-    <section className="panel">
+    <section className="panel traffic-panel">
       <div className="panel-head">
         <h2 className="panel-title">{t("connection.traffic")}</h2>
         <span className="panel-note">{t("connection.traffic.window")}</span>
       </div>
-      <div className="panel-body" style={{ paddingTop: 14 }}>
+      <div className="panel-body">
         <div className="traffic-numbers">
           <div className="traffic-number">
             <span>{t("connection.down")}</span>
@@ -124,7 +145,6 @@ function TrafficPanel() {
 
 export function ConnectionPage() {
   const t = useT();
-  const lang = useLang();
   const snapshot = useStore((state) => state.snapshot);
   const busy = useStore((state) => state.busy);
   const connect = useStore((state) => state.connect);
@@ -137,22 +157,36 @@ export function ConnectionPage() {
   const navigate = useStore((state) => state.navigate);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [deployingTun, setDeployingTun] = useState(false);
+  const [tunDeployError, setTunDeployError] = useState("");
+  const pendingTun = useStore((state) => state.pendingTun);
+  const dismissTunFallback = useStore((state) => state.dismissTunFallback);
+  const toast = useStore((state) => state.toast);
+  const refresh = useStore((state) => state.refresh);
 
   const nodes = snapshot?.nodes ?? [];
+  const pendingNode = pendingTun && nodes.find((node) => node.id === pendingTun.profileId);
   const connection = snapshot?.connection;
   const phase = connection?.phase ?? "disconnected";
   const mode = connection?.mode === "pac" ? "system-proxy" : connection?.mode ?? "system-proxy";
-  const policy = connection?.requestedPolicy ?? connection?.policy ?? "rule";
-
-  const candidates = useMemo(() => {
-    const sorted = [...nodes].sort((a, b) => Number(b.favorite) - Number(a.favorite));
-    return sorted.slice(0, 5);
-  }, [nodes]);
+  const policy = connection?.policy ?? "rule";
+  const systemProxyAvailable = snapshot?.systemProxyAvailable !== false;
+  const tunSupported = snapshot?.tunSupported !== false;
+  const tunAvailable = snapshot?.tunAvailable !== false;
+  const modeOptions: TakeoverMode[] = [];
+  if (systemProxyAvailable) modeOptions.push("system-proxy");
+  modeOptions.push("manual");
+  if (tunSupported || mode === "tun") modeOptions.push("tun");
+  const policyOptions: RoutingPolicy[] = mode === "tun"
+    ? (snapshot?.tunRuleRouting ? ["rule", "global"] : ["global"])
+    : ["rule", "global", "direct"];
+  const policyValue = policyOptions.includes(policy) ? policy : undefined;
+  const connectMode: TakeoverMode = mode === "system-proxy" && !systemProxyAvailable ? "manual" : mode;
 
   const selected = useMemo(() => {
     if (connection?.profileId) return nodes.find((node) => node.id === connection.profileId);
-    return candidates[0];
-  }, [connection?.profileId, candidates, nodes]);
+    return nodes.find((node) => node.favorite) ?? nodes[0];
+  }, [connection?.profileId, nodes]);
 
   const filtered = useMemo(() => {
     const term = query.trim().toLowerCase();
@@ -166,12 +200,50 @@ export function ConnectionPage() {
     return <div className="page" />;
   }
 
-  const isBusy = phase === "connecting" || phase === "disconnecting" || busy !== null;
+  const isBusy = deployingTun || phase === "connecting" || phase === "disconnecting" || busy !== null;
 
-  const headline = phase === "connected" && mode === "manual" ? t("connection.localOnly") : phase === "failed" && mode === "tun" ? t("connection.failedTun") : phaseHeadline(t, phase);
-  const subline = phase === "failed" && mode === "tun" ? t("connection.failedTunSub") : phaseSub(t, phase, mode);
+  const deployTun = async () => {
+    setDeployingTun(true);
+    setTunDeployError("");
+    try {
+      await api.deployTun();
+      await refresh();
+      await setMode("tun");
+    } catch (error) {
+      const detail =
+        error && typeof error === "object" && "detail" in error && typeof (error as { detail?: unknown }).detail === "string"
+          ? (error as { detail: string }).detail
+          : String(error);
+      setTunDeployError(detail);
+    } finally {
+      setDeployingTun(false);
+    }
+  };
 
   const issue = connection.error ?? connection.takeoverError;
+  // Refused before anything started (preflight, missing core, unsupported
+  // protocol): say "connection failed", not "takeover failed".
+  const preflightFailure =
+    phase === "failed" &&
+    typeof issue !== "string" &&
+    issue !== undefined &&
+    ["config_invalid", "core_missing", "unsupported_protocol", "invalid_value", "tun_rules_unsupported", "not_found"].includes(issue.code);
+  const headline =
+    phase === "connected" && mode === "manual"
+      ? t("connection.localOnly")
+      : preflightFailure
+        ? t("connection.failedPreflight")
+        : phase === "failed" && mode === "tun"
+          ? t("connection.failedTun")
+          : phaseHeadline(t, phase);
+  const subline = preflightFailure
+    ? t("connection.failedPreflightSub")
+    : phase === "failed" && mode === "tun"
+      ? t("connection.failedTunSub")
+      : phaseSub(t, phase, mode, connection.policy, connection.inboundPort);
+  const tunFallbackOffer = mode === "tun" && policy === "rule" && phase === "failed" && typeof issue !== "string" && issue?.code === "tun_rules_unsupported";
+  const probeIssue = phase === "connected" && connection.nodeProbe?.status === "unavailable"
+    ? connection.nodeProbe.detail : undefined;
   const issueText = typeof issue === "string" ? issue : issue?.detail ?? (issue ? t(issue.key) : undefined);
   const requiredCore = phase === "failed" && typeof issue !== "string" && issue?.code === "core_missing"
     ? issue.requiredCore : undefined;
@@ -194,23 +266,41 @@ export function ConnectionPage() {
         : {
             label: phase === "connecting" ? t("connection.connecting") : t("connection.connect"),
             action: () => {
-              if (selected) void connect(selected.id, mode, policy);
+              if (selected && policyValue) void connect(selected.id, connectMode, policyValue);
             },
             tone: "btn-primary",
           };
 
   return (
-    <div className="page">
-      <div className="hero-grid">
+    <>
+      <div className="page connection-page" data-extra={!!(connection.lan || issueText || probeIssue || connection.routingWarnings?.length || (tunSupported && !tunAvailable))}>
         <section className="status-card" aria-live="polite">
           <Motif />
           <div className="status-eyebrow">01 / CONNECTION</div>
-          <h2 className="status-headline">{headline}</h2>
+          <h2 className="status-headline">
+            {headline}
+            {phase === "connected" && connection.nodeProbe ? (
+              connection.nodeProbe.status === "ok" ? (
+                <span className="badge" data-tone="ok" style={{ marginLeft: 12, verticalAlign: "middle" }}>
+                  {t("connection.probe.ok", { ms: connection.nodeProbe.latencyMs ?? 0 })}
+                </span>
+              ) : (
+                <span
+                  className="badge"
+                  data-tone="danger"
+                  style={{ marginLeft: 12, verticalAlign: "middle" }}
+                  title={connection.nodeProbe.detail}
+                >
+                  {t("connection.probe.unavailable")}
+                </span>
+              )
+            ) : null}
+          </h2>
           <p className="status-line">{subline}</p>
           <div className="status-node">
             {selected ? (
               <>
-                <span>{connection.profileRemark ?? selected.remark}</span>
+                <span title={connection.profileRemark ?? selected.remark}>{connection.profileRemark ?? selected.remark}</span>
                 <span className="sep">·</span>
                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
                   {protocolLabel(selected.protocol)} · {transportLabel(selected.transport)}
@@ -222,166 +312,152 @@ export function ConnectionPage() {
             )}
           </div>
           {issueText ? <p className="status-error">{issueText}</p> : null}
-          <div className="status-actions">
-            <button
-              type="button"
-              className={`btn ${primary.tone}`}
-              onClick={primary.action}
-              disabled={isBusy || (!selected && phase !== "failed")}
-            >
-              {phase === "connecting" || busy === "install-core" ? <Icon name="refresh" size={15} className="spin" /> : null}
-              {primary.label}
-            </button>
-            <button type="button" className="btn btn-outline" onClick={() => setPickerOpen(true)} disabled={nodes.length === 0}>
-              {t("connection.changeNode")}
-            </button>
+          {probeIssue && probeIssue !== issueText ? <p className="status-error" role="status">{probeIssue}</p> : null}
+          <div className="connection-actions">
+            <div className="status-actions">
+              <button
+                type="button"
+                className={`btn ${primary.tone}`}
+                onClick={primary.action}
+                disabled={isBusy || (phase === "disconnected" && (!selected || !policyValue || (mode === "tun" && !tunAvailable)))}
+              >
+                {phase === "connecting" || busy === "install-core" ? <Icon name="refresh" size={15} className="spin" /> : null}
+                {primary.label}
+              </button>
+              {tunFallbackOffer && selected ? (
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  disabled={isBusy}
+                  onClick={() => void connect(selected.id, "tun", "rule", true)}
+                >
+                  {t("connection.connectGlobalAnyway")}
+                </button>
+              ) : null}
+              <button type="button" className="btn btn-outline" onClick={() => nodes.length ? setPickerOpen(true) : navigate("nodes")} disabled={isBusy}>
+                {t(nodes.length ? "connection.changeNode" : "nodes.import.title")}
+              </button>
+            </div>
+            <label className="route-choice">
+              <span id="access-label">{t("connection.mode")}</span>
+              <select className="control" aria-labelledby="access-label" title={t(`connection.scope.${connectMode}`)}
+                value={connectMode} disabled={isBusy} onChange={e => void setMode(e.target.value as TakeoverMode)}>
+                {modeOptions.map(option => (
+                  <option key={option} value={option} disabled={option === "tun" && !tunAvailable}>
+                    {t(`connection.mode.${option === "system-proxy" ? "system" : option}`)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="route-choice">
+              <span id="policy-label">{t("connection.policy")}</span>
+              <select className="control" aria-labelledby="policy-label"
+                title={t(policyValue ? `connection.effect.${policyValue}` : "connection.effect.unavailable")}
+                value={policyValue ?? ""} disabled={isBusy || (mode === "tun" && !tunAvailable)}
+                onChange={e => void setPolicy(e.target.value as RoutingPolicy)}>
+                {!policyValue && <option disabled value="">—</option>}
+                {policyOptions.map(option => (
+                  <option key={option} value={option}>{t(`connection.policy.${option}`)}</option>
+                ))}
+              </select>
+            </label>
           </div>
+          {!policyValue && <p className="field-hint">{t("connection.effect.unavailable")}</p>}
+          {!systemProxyAvailable ? <p className="field-hint">{t("connection.mode.systemUnavailable")}</p> : null}
+          {tunSupported && !tunAvailable ? <p className="field-hint">{t("connection.mode.tunUnavailable")}</p> : null}
+          {tunSupported && !tunAvailable && snapshot.tunDeployable ? (
+            <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={isBusy || api.kind === "mock"}
+                onClick={() => void deployTun()}
+              >
+                {deployingTun ? t("connection.mode.tunDeploying") : t("connection.mode.tunDeploy")}
+              </button>
+              {tunDeployError ? <p className="field-hint" role="alert">{tunDeployError}</p> : null}
+            </div>
+          ) : null}
+          {phase === "connected" && connection.requestedPolicy && connection.requestedPolicy !== connection.policy ? (
+            <p className="field-hint">
+              {t("connection.policy.actual", {
+                policy: t(`connection.policy.${connection.policy}`),
+                requested: t(`connection.policy.${connection.requestedPolicy}`),
+              })}
+            </p>
+          ) : null}
+          {phase === "connected" ? (
+            <div className="routing-footer">
+              <span className="field-hint">{t("connection.reconnectHint")}</span>
+              {connection.inboundPort ? (
+                <button type="button" className="btn btn-outline btn-sm mono" title={t("connection.copyAddress")}
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(`127.0.0.1:${connection.inboundPort}`);
+                      toast("ok", t("connection.copiedAddress"));
+                    } catch {
+                      toast("danger", t("connection.copyFailed"));
+                    }
+                  }}>
+                  HTTP / SOCKS · 127.0.0.1:{connection.inboundPort} <Icon name="copy" size={13} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </section>
 
+        {phase === "connected" && pendingTun && pendingNode ? (
+          <section className="panel" style={{ marginTop: 16 }} role="alert">
+            <div className="panel-body">
+              <strong>{t("connection.switchRefused", { node: pendingNode.remark })}</strong>
+              <p className="field-hint">{pendingTun.detail}</p>
+              <div className="status-actions" style={{ marginTop: 10 }}>
+                <button type="button" className="btn btn-outline" disabled={isBusy}
+                  onClick={dismissTunFallback}>{t("connection.keepCurrent")}</button>
+                <button type="button" className="btn btn-primary" disabled={isBusy}
+                  onClick={() => void connect(pendingNode.id, "tun", "rule", true)}>
+                  {t("connection.connectGlobalAnyway")}
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : null}
+
+        {connection.routingWarnings?.length ? (
+          <section className="panel" style={{ marginTop: 16 }}>
+            <div className="panel-body">
+              {connection.routingWarnings.map((warning) => (
+                <p className="field-hint" key={warning} style={{ color: "var(--warn)" }}>{warning}</p>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {phase === "connected" && connection.lan
+          ? <LanAccess key={connection.startedAt} lan={connection.lan} /> : null}
+
         <TrafficPanel />
+
+        {pickerOpen ? (
+          <NodePicker
+            nodes={filtered}
+            query={query}
+            onQuery={setQuery}
+            currentId={phase === "connected" ? connection.profileId : undefined}
+            onPick={(node) => {
+              setPickerOpen(false);
+              setQuery("");
+              void switchNode(node.id);
+            }}
+            onClose={() => setPickerOpen(false)}
+          />
+        ) : null}
       </div>
-
-      {phase === "connected" && connection.lan
-        ? <LanAccess key={connection.startedAt} lan={connection.lan} /> : null}
-
-      <section className="panel" style={{ marginTop: 16 }}>
-        <div className="panel-body">
-          <div className="form-grid">
-            <div>
-              <label className="field-label" htmlFor="access-mode">
-                {t("connection.mode")}
-              </label>
-              <p className="field-hint">{t("connection.mode.hint")}</p>
-              <select
-                id="access-mode"
-                className="control"
-                style={{ marginTop: 10 }}
-                value={mode}
-                onChange={(event) => void setMode(event.target.value as TakeoverMode)}
-              >
-                <option value="system-proxy">{t("connection.mode.system")}</option>
-                <option value="manual">{t("connection.mode.manual")}</option>
-                {(snapshot.tunAvailable || mode === "tun") ? <option value="tun" disabled={!snapshot.tunAvailable}>{t("connection.mode.tun")}</option> : null}
-              </select>
-              {mode === "tun" ? <p className="field-hint">{t(snapshot.tunRuleRouting ? "connection.mode.tunRuleHint" : "connection.mode.tunHint")}</p> : null}
-              {mode !== "tun" && policy === "rule" ? <p className="field-hint">{t("connection.mode.pacHint")}</p> : null}
-            </div>
-            <div>
-              <label className="field-label" htmlFor="routing-policy">
-                {t("connection.policy")}
-              </label>
-              <p className="field-hint">{t("connection.policy.hint")}</p>
-              <select
-                id="routing-policy"
-                className="control"
-                style={{ marginTop: 10 }}
-                value={policy}
-                onChange={(event) => void setPolicy(event.target.value as RoutingPolicy)}
-              >
-                <option value="rule">{t("connection.policy.rule")}</option>
-                <option value="global">{t("connection.policy.global")}</option>
-                <option value="direct">{t("connection.policy.direct")}</option>
-              </select>
-              <div role="status" aria-live="polite">
-                {connection.policy !== policy ? <p className="field-hint">{t("connection.policy.effective")}: {t(`connection.policy.${connection.policy}`)}</p> : null}
-                {connection.routingWarnings?.map((warning) => <p className="field-hint" key={warning}>{warning}</p>)}
-              </div>
-              {snapshot.connection.inboundPort ? (
-                <p className="field-hint mono" style={{ marginTop: 8 }}>
-                  {snapshot.connection.mode === "system-proxy" || snapshot.connection.mode === "pac" ? "HTTP/SOCKS" : "SOCKS"} 127.0.0.1:
-                  {snapshot.connection.inboundPort}
-                  {snapshot.connection.apiPort ? ` · API ${snapshot.connection.apiPort}` : ""}
-                </p>
-              ) : null}
-              {snapshot.connection.pacUrl ? (
-                <p className="field-hint mono" style={{ marginTop: 6 }}>
-                  PAC {snapshot.connection.pacUrl}
-                </p>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section className="panel" style={{ marginTop: 16 }}>
-        <div className="panel-head">
-          <h2 className="panel-title">{t("connection.favorite")}</h2>
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => navigate("nodes")}>
-            {t("connection.allNodes")} <Icon name="arrow-right" size={13} />
-          </button>
-        </div>
-        <div>
-          {candidates.length === 0 ? (
-            <div className="empty">
-              <b>{t("connection.noNodes")}</b>
-              {t("connection.noNodesHint")}
-            </div>
-          ) : (
-            candidates.map((node) => (
-              <div
-                key={node.id}
-                className="row"
-                style={{ gridTemplateColumns: "minmax(0,1fr) 80px 96px" }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div className="node-name">
-                    {node.favorite ? <Icon name="star" size={12} style={{ color: "var(--warn)" }} /> : null}
-                    <span>{node.remark}</span>
-                  </div>
-                  <div className="node-sub">
-                    {protocolLabel(node.protocol)} · {transportLabel(node.transport)} · {connection.profileId === node.id ? connection.core ?? node.core : node.core}
-                  </div>
-                </div>
-                <div className="latency" data-tone={latencyTone(node.latency?.ms)}>
-                  {node.latency ? `${node.latency.ms} ms` : "—"}
-                </div>
-                {connection.profileId === node.id ? (
-                  <span className="badge" data-tone="active" style={{ justifySelf: "end" }}>
-                    <Icon name="check" size={12} /> {t("connection.inUse")}
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-outline btn-sm"
-                    style={{ justifySelf: "end" }}
-                    disabled={isBusy}
-                    onClick={() => void switchNode(node.id)}
-                  >
-                    {t("connection.switch")}
-                  </button>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-        <div className="panel-body" style={{ borderTop: "1px solid var(--line)", paddingTop: 12 }}>
-          <p className="field-hint" style={{ marginTop: 0 }}>
-            {t("connection.nodeCount", { n: nodes.length })}
-            {connection.startedAt ? ` · 连接于 ${clock(connection.startedAt, lang)}` : ""}
-          </p>
-        </div>
-      </section>
-
       <div className="origin-note">
-        <span>v2rayR / {t("connection.title")}</span>
+        <span>Singport / {t("connection.title")}</span>
         <span className="mono">API v{snapshot.version.apiVersion} · schema {snapshot.version.settingsSchema}</span>
       </div>
-
-      {pickerOpen ? (
-        <NodePicker
-          nodes={filtered}
-          query={query}
-          onQuery={setQuery}
-          currentId={connection.profileId}
-          onPick={(node) => {
-            setPickerOpen(false);
-            setQuery("");
-            void switchNode(node.id);
-          }}
-          onClose={() => setPickerOpen(false)}
-        />
-      ) : null}
-    </div>
+    </>
   );
 }
 
@@ -425,6 +501,7 @@ function NodePicker({
                 textAlign: "left",
                 cursor: "pointer",
               }}
+              disabled={currentId === node.id}
               onClick={() => onPick(node)}
             >
               <div style={{ minWidth: 0 }}>

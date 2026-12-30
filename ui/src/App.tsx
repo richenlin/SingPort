@@ -1,4 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
+import { translate } from "./lib/i18n";
 import { isPreview } from "./lib/api";
 import { useEffect } from "react";
 import { Rail } from "./components/Rail";
@@ -7,13 +8,21 @@ import { Toasts } from "./components/Toasts";
 import { ConnectionPage } from "./pages/Connection";
 import { NodesPage } from "./pages/Nodes";
 import { SettingsPage } from "./pages/Settings";
-import { SpeedtestPage } from "./pages/Speedtest";
 import { SubscriptionsPage } from "./pages/Subscriptions";
-import { pageFromHash, useStore, useT } from "./store";
+import { applyDocumentTheme, pageFromHash, useStore } from "./store";
 import type { AppSnapshot, TrafficView } from "./lib/types";
 
+// Tauri types the disposer as void, but it returns an IPC promise at runtime.
+// A listener may already have disappeared while its webview was closing.
+async function releaseListener(stop: () => void) {
+  try {
+    await stop();
+  } catch {
+    // Its disposed callback is already inert. Continue cleaning up the others.
+  }
+}
+
 export default function App() {
-  const t = useT();
   const page = useStore((state) => state.page);
   const navigate = useStore((state) => state.navigate);
   const boot = useStore((state) => state.boot);
@@ -32,10 +41,12 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<string>("app-update-available", ({ payload }) => {
-      if (!disposed) useStore.getState().toast("info", t("maintenance.updateAvailable"), payload);
-    }).then((stop) => { if (disposed) stop(); else unlisten = stop; }).catch(() => {});
-    return () => { disposed = true; unlisten?.(); };
-  }, [t]);
+      if (disposed) return;
+      const state = useStore.getState();
+      state.toast("info", translate(state.lang, "maintenance.updateAvailable"), payload);
+    }).then((stop) => { if (disposed) void releaseListener(stop); else unlisten = stop; }).catch(() => {});
+    return () => { disposed = true; if (unlisten) void releaseListener(unlisten); };
+  }, []);
 
   // Keep the URL and the visible page in sync, so reloads land where the user was.
   useEffect(() => {
@@ -75,7 +86,7 @@ export default function App() {
     if (isPreview) return;
     let disposed = false;
     const stops: Array<() => void> = [];
-    const keep = (stop: () => void) => { if (disposed) stop(); else stops.push(stop); };
+    const keep = (stop: () => void) => { if (disposed) void releaseListener(stop); else stops.push(stop); };
     const sessionReady = listen<AppSnapshot>("session://changed", ({ payload }) => {
       if (!disposed) useStore.getState().adoptSnapshot(payload);
     }).then(keep).catch(() => {});
@@ -88,11 +99,23 @@ export default function App() {
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 30_000);
     return () => {
       disposed = true;
-      stops.forEach((stop) => stop());
+      stops.forEach((stop) => void releaseListener(stop));
       document.removeEventListener("visibilitychange", onVisible);
       window.clearInterval(timer);
     };
   }, [refresh]);
+
+  useEffect(() => {
+    if (appearance?.theme !== "system" || !window.matchMedia) return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const sync = () => {
+      const themeMode = media.matches ? "dark" : "light";
+      useStore.setState({ themeMode });
+      applyDocumentTheme(themeMode);
+    };
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, [appearance?.theme]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -101,8 +124,8 @@ export default function App() {
   }, [appearance?.compact, appearance?.reduceMotion]);
 
   useEffect(() => {
-    const titleKey = { connection: "连接", nodes: "节点", subscriptions: "订阅", speedtest: "测速", settings: "设置" } as const;
-    document.title = `v2rayR · ${titleKey[page]}`;
+    const titleKey = { connection: "连接", nodes: "节点", subscriptions: "订阅", settings: "设置" } as const;
+    document.title = `Singport · ${titleKey[page]}`;
   }, [page]);
 
   if (loading) {
@@ -148,7 +171,6 @@ export default function App() {
           {page === "connection" ? <ConnectionPage /> : null}
           {page === "nodes" ? <NodesPage /> : null}
           {page === "subscriptions" ? <SubscriptionsPage /> : null}
-          {page === "speedtest" ? <SpeedtestPage /> : null}
           {page === "settings" ? <SettingsPage /> : null}
         </main>
         <Toasts />

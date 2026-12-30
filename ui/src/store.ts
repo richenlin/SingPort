@@ -23,7 +23,15 @@ import type {
   TrafficView,
 } from "./lib/types";
 
-export type Page = "connection" | "nodes" | "subscriptions" | "speedtest" | "settings";
+export type Page = "connection" | "nodes" | "subscriptions" | "settings";
+
+// Problems refused before anything started get a "connection failed" toast;
+// only a failed OS takeover is "takeover failed".
+const PREFLIGHT_CODES = new Set(["config_invalid", "core_missing", "unsupported_protocol", "invalid_value", "tun_rules_unsupported", "not_found"]);
+
+function failureTitle(lang: Lang, problem: Problem): string {
+  return translate(lang, PREFLIGHT_CODES.has(problem.code) ? "connection.failedPreflight" : "connection.failed");
+}
 
 export interface Toast {
   id: number;
@@ -34,6 +42,9 @@ export interface Toast {
 
 interface State {
   snapshot?: AppSnapshot;
+  pendingTun?: { profileId: string; detail: string };
+  offerTunFallback: (profileId: string | undefined, original: AppSnapshot["connection"], problem: Problem) => void;
+  dismissTunFallback: () => void;
   /**
    * Kept apart from `snapshot` so the once-per-second traffic tick re-renders
    * only the traffic panel, not every page that reads the snapshot.
@@ -61,10 +72,9 @@ interface State {
   navigate: (page: Page) => void;
   toast: (tone: Toast["tone"], title: string, detail?: string) => void;
   dismissToast: (id: number) => void;
-  toggleTheme: () => void;
   setLang: (lang: Lang) => void;
 
-  connect: (id: string, mode: TakeoverMode, policy: RoutingPolicy) => Promise<void>;
+  connect: (id: string, mode: TakeoverMode, policy: RoutingPolicy, allowTunGlobalFallback?: boolean) => Promise<void>;
   disconnect: () => Promise<void>;
   switchNode: (id: string) => Promise<void>;
   setMode: (mode: TakeoverMode) => Promise<void>;
@@ -91,7 +101,7 @@ interface State {
   removeRule: (id: string) => Promise<void>;
   probeCores: () => Promise<void>;
   installCore: (kind: CoreKind) => Promise<boolean>;
-  resetSettings: () => Promise<void>;
+  resetSettings: () => Promise<boolean>;
 
   setNodeQuery: (query: string) => void;
   setNodeScope: (scope: "all" | "favorites") => void;
@@ -104,8 +114,6 @@ let trafficRevision = 0;
 
 function detectInitialTheme(): "light" | "dark" {
   if (typeof window === "undefined") return "light";
-  const stored = readStorage("v2rayr.theme");
-  if (stored === "light" || stored === "dark") return stored;
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
@@ -119,9 +127,9 @@ export const useStore = create<State>((set, get) => ({
   testing: false,
   testProgress: { done: 0, total: 0 },
   lastResults: [],
-  nodeQuery: readStorage("v2rayr.nodeQuery") ?? "",
-  nodeScope: readStorage("v2rayr.nodeScope") === "favorites" ? "favorites" : "all",
-  nodeProtocol: readStorage("v2rayr.nodeProtocol") ?? "all",
+  nodeQuery: readStorage("singport.nodeQuery") ?? "",
+  nodeScope: readStorage("singport.nodeScope") === "favorites" ? "favorites" : "all",
+  nodeProtocol: readStorage("singport.nodeProtocol") ?? "all",
   rules: [],
 
   boot: async () => {
@@ -166,12 +174,39 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  adoptSnapshot: (snapshot) => { stateRevision += 1; trafficRevision += 1; set({ snapshot, traffic: snapshot.traffic }); },
+  adoptSnapshot: (snapshot) => {
+    stateRevision += 1;
+    trafficRevision += 1;
+    const before = get().snapshot?.connection;
+    const next = snapshot.connection;
+    const sameSession = next.phase === "connected" && before?.phase === "connected"
+      && before.startedAt === next.startedAt && before.profileId === next.profileId;
+    const appearance = snapshot.settings.appearance;
+    const old = get().snapshot?.settings.appearance;
+    if (old?.language !== appearance.language || old?.theme !== appearance.theme) {
+      const themeMode = appearance.theme === "system" ? detectInitialTheme() : appearance.theme;
+      const lang = resolveLang(appearance.language);
+      set({ themeMode, lang });
+      applyDocumentTheme(themeMode);
+      applyDocumentLang(lang);
+    }
+    set({ snapshot, traffic: snapshot.traffic, pendingTun: sameSession ? get().pendingTun : undefined });
+  },
+
+  offerTunFallback: (profileId, original, problem) => {
+    const active = get().snapshot?.connection;
+    if (!profileId || active?.phase !== "connected" || active.startedAt !== original.startedAt
+      || active.profileId !== original.profileId) return;
+    set({ pendingTun: { profileId, detail: problemTextSafe(get().lang, problem) } });
+    get().navigate("connection");
+  },
+
+  dismissTunFallback: () => set({ pendingTun: undefined }),
 
   applyTraffic: (traffic) => { trafficRevision += 1; set({ traffic }); },
 
   navigate: (page) => {
-    writeStorage("v2rayr.page", page);
+    writeStorage("singport.page", page);
     set({ page });
     if (typeof window !== "undefined") {
       window.location.hash = `#/${page}`;
@@ -187,50 +222,48 @@ export const useStore = create<State>((set, get) => ({
 
   dismissToast: (id) => set({ toasts: get().toasts.filter((toast) => toast.id !== id) }),
 
-  toggleTheme: () => {
-    const next = get().themeMode === "dark" ? "light" : "dark";
-    writeStorage("v2rayr.theme", next);
-    set({ themeMode: next });
-    applyDocumentTheme(next);
-  },
-
   setLang: (lang) => {
     set({ lang });
     applyDocumentLang(lang);
   },
 
-  connect: async (id, mode, policy) => {
-    set({ busy: "connect" });
+  connect: async (id, mode, policy, allowTunGlobalFallback = false) => {
+    const original = get().snapshot?.connection;
+    set({ pendingTun: undefined, busy: "connect" });
     try {
-      const snapshot = await api.connect(id, mode, policy);
+      const snapshot = await api.connect(id, mode, policy, allowTunGlobalFallback);
       get().adoptSnapshot(snapshot);
       get().toast("ok", "已连接", snapshot.connection.profileRemark);
     } catch (error) {
       const problem = toProblem(error) as Problem;
       await get().refresh();
+      if (problem.code === "tun_rules_unsupported" && original?.phase === "connected") {
+        get().offerTunFallback(id, original, problem);
+      }
       if (problem.requiredCore) get().navigate("connection");
-      get().toast("danger", translate(get().lang, "connection.failed"), problemTextSafe(get().lang, problem));
+      get().toast("danger", failureTitle(get().lang, problem), problemTextSafe(get().lang, problem));
     } finally {
       set({ busy: null });
     }
   },
 
   disconnect: async () => {
-    set({ busy: "disconnect" });
+    set({ pendingTun: undefined, busy: "disconnect" });
     try {
       const snapshot = await api.disconnect();
       get().adoptSnapshot(snapshot);
       get().toast("info", translate(get().lang, "connection.disconnected"));
     } catch (error) {
       const problem = toProblem(error) as Problem;
-      get().toast("danger", translate(get().lang, "connection.failed"), problemTextSafe(get().lang, problem));
+      get().toast("danger", failureTitle(get().lang, problem), problemTextSafe(get().lang, problem));
     } finally {
       set({ busy: null });
     }
   },
 
   switchNode: async (id) => {
-    set({ busy: "switch" });
+    const original = get().snapshot?.connection;
+    set({ pendingTun: undefined, busy: "switch" });
     try {
       const snapshot = await api.switchNode(id);
       get().adoptSnapshot(snapshot);
@@ -238,44 +271,63 @@ export const useStore = create<State>((set, get) => ({
     } catch (error) {
       const problem = toProblem(error) as Problem;
       await get().refresh();
-      get().toast("danger", translate(get().lang, "connection.failed"), problemTextSafe(get().lang, problem));
+      if (problem.code === "tun_rules_unsupported" && original?.phase === "connected") {
+        get().offerTunFallback(id, original, problem);
+      }
+      get().toast("danger", failureTitle(get().lang, problem), problemTextSafe(get().lang, problem));
     } finally {
       set({ busy: null });
     }
   },
 
   setMode: async (mode) => {
+    if (get().busy) return;
+    const original = get().snapshot?.connection;
+    set({ pendingTun: undefined, busy: "switch" });
     try {
       const snapshot = await api.setMode(mode);
       get().adoptSnapshot(snapshot);
     } catch (error) {
       const problem = toProblem(error) as Problem;
-      get().toast("danger", translate(get().lang, "connection.failed"), problemTextSafe(get().lang, problem));
+      get().toast("danger", failureTitle(get().lang, problem), problemTextSafe(get().lang, problem));
       await get().refresh();
+      if (problem.code === "tun_rules_unsupported" && original?.phase === "connected") {
+        get().offerTunFallback(original.profileId, original, problem);
+      }
+    } finally {
+      set({ busy: null });
     }
   },
 
   setPolicy: async (policy) => {
+    if (get().busy) return;
+    const original = get().snapshot?.connection;
+    set({ pendingTun: undefined, busy: "switch" });
     try {
       const snapshot = await api.setPolicy(policy);
       get().adoptSnapshot(snapshot);
       get().toast("info", translate(get().lang, "connection.policy"), policyLabel(get().lang, policy));
     } catch (error) {
       const problem = toProblem(error) as Problem;
-      get().toast("danger", translate(get().lang, "connection.failed"), problemTextSafe(get().lang, problem));
+      get().toast("danger", failureTitle(get().lang, problem), problemTextSafe(get().lang, problem));
       await get().refresh();
+      if (problem.code === "tun_rules_unsupported" && original?.phase === "connected") {
+        get().offerTunFallback(original.profileId, original, problem);
+      }
+    } finally {
+      set({ busy: null });
     }
   },
 
   retry: async () => {
-    set({ busy: "retry" });
+    set({ pendingTun: undefined, busy: "retry" });
     try {
       const snapshot = await api.retry();
       get().adoptSnapshot(snapshot);
     } catch (error) {
       const problem = toProblem(error) as Problem;
       await get().refresh();
-      get().toast("danger", translate(get().lang, "connection.failed"), problemTextSafe(get().lang, problem));
+      get().toast("danger", failureTitle(get().lang, problem), problemTextSafe(get().lang, problem));
     } finally {
       set({ busy: null });
     }
@@ -291,13 +343,20 @@ export const useStore = create<State>((set, get) => ({
         failures: report.failures.length,
         subscriptions: subscriptionIds.length,
       };
-      get().toast(
-        summary.failures > 0 ? "info" : "ok",
-        translate(get().lang, "nodes.import.result", {
+      const messages = [];
+      if (summary.added || summary.duplicates || summary.failures || !summary.subscriptions) {
+        messages.push(translate(get().lang, "nodes.import.result", {
           added: summary.added,
           dup: summary.duplicates,
           failed: summary.failures,
-        }),
+        }));
+      }
+      if (summary.subscriptions) {
+        messages.push(translate(get().lang, "nodes.import.subscriptions", { n: summary.subscriptions }));
+      }
+      get().toast(
+        summary.failures > 0 ? "info" : "ok",
+        messages.join(" · "),
         report.failures[0] ? `${report.failures[0].source} · ${problemTextSafe(get().lang, report.failures[0].error)}` : undefined,
       );
       return summary;
@@ -351,7 +410,8 @@ export const useStore = create<State>((set, get) => ({
 
   testLatency: async (ids) => {
     const nodes = get().snapshot?.nodes ?? [];
-    const total = ids?.length ?? nodes.length;
+    if (get().testing) return;
+    const total = ids?.length || nodes.length;
     set({ testing: true, testProgress: { done: 0, total } });
     try {
       const results = await api.testLatency(ids ?? []);
@@ -360,7 +420,7 @@ export const useStore = create<State>((set, get) => ({
       const failed = results.filter((result) => result.error).length;
       get().toast(
         failed > 0 ? "info" : "ok",
-        translate(get().lang, "speed.running"),
+        translate(get().lang, "speed.finished"),
         `${results.length - failed} OK${failed ? ` · ${failed} ${translate(get().lang, "speed.failed")}` : ""}`,
       );
     } catch (error) {
@@ -445,14 +505,10 @@ export const useStore = create<State>((set, get) => ({
     set({ busy: "settings" });
     try {
       const settings = await api.saveSettings(patches);
+      const snapshot = get().snapshot;
+      if (snapshot && settings.revision >= snapshot.settings.revision) get().adoptSnapshot({ ...snapshot, settings });
       await get().refresh();
-      set({ lang: resolveLang(settings.appearance.language) });
-      applyDocumentLang(get().lang);
-      if (settings.appearance.theme !== "system") {
-        set({ themeMode: settings.appearance.theme });
-        applyDocumentTheme(settings.appearance.theme);
-        writeStorage("v2rayr.theme", settings.appearance.theme);
-      }
+      if (patches.some((patch) => patch.group === "inbound")) await get().loadRules();
       get().toast("ok", translate(get().lang, "common.saved"));
       return true;
     } catch (error) {
@@ -545,19 +601,27 @@ export const useStore = create<State>((set, get) => ({
   },
 
   resetSettings: async () => {
+    set({ busy: "settings" });
     try {
       const settings = await api.resetSettings();
+      const snapshot = get().snapshot;
+      if (snapshot && settings.revision >= snapshot.settings.revision) get().adoptSnapshot({ ...snapshot, settings });
       await get().refresh();
+      await get().loadRules();
       get().toast("info", translate(get().lang, "settings.reset"), `${settings.revision}`);
+      return true;
     } catch (error) {
       const problem = toProblem(error) as Problem;
       get().toast("danger", translate(get().lang, "settings.reset"), problemTextSafe(get().lang, problem));
+      return false;
+    } finally {
+      set({ busy: null });
     }
   },
 
-  setNodeQuery: (nodeQuery) => { writeStorage("v2rayr.nodeQuery", nodeQuery); set({ nodeQuery }); },
-  setNodeScope: (nodeScope) => { writeStorage("v2rayr.nodeScope", nodeScope); set({ nodeScope }); },
-  setNodeProtocol: (nodeProtocol) => { writeStorage("v2rayr.nodeProtocol", nodeProtocol); set({ nodeProtocol }); },
+  setNodeQuery: (nodeQuery) => { writeStorage("singport.nodeQuery", nodeQuery); set({ nodeQuery }); },
+  setNodeScope: (nodeScope) => { writeStorage("singport.nodeScope", nodeScope); set({ nodeScope }); },
+  setNodeProtocol: (nodeProtocol) => { writeStorage("singport.nodeProtocol", nodeProtocol); set({ nodeProtocol }); },
 }));
 
 export function useT(): (key: string, vars?: Record<string, string | number>) => string {
@@ -571,8 +635,10 @@ export function useLang(): Lang {
 
 export function pageFromHash(): Page {
   const hash = typeof window === "undefined" ? "" : window.location.hash.replace(/^#\/?/, "");
-  const pages: Page[] = ["connection", "nodes", "subscriptions", "speedtest", "settings"];
-  return (pages.find((page) => page === (hash || readStorage("v2rayr.page"))) ?? "connection") as Page;
+  const pages: Page[] = ["connection", "nodes", "subscriptions", "settings"];
+  const requested = hash || readStorage("singport.page");
+  if (requested === "speedtest") return "nodes";
+  return pages.find((page) => page === requested) ?? "connection";
 }
 
 export function applyDocumentTheme(theme: "light" | "dark"): void {

@@ -1,52 +1,98 @@
+import { PortForwardEditor } from "../components/PortForwardEditor";
 import { useStoredState } from "../lib/useStoredState";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Modal } from "../components/Modal";
-import { Icon } from "../components/Icon";
+import { useCallback, useEffect, useRef, useState, Fragment, type ReactNode } from "react";
+import { ConfirmDialog, Modal } from "../components/Modal";
+import { Icon, type IconName } from "../components/Icon";
 import { Field, SearchInput, Select, Toggle } from "../components/Controls";
 import { problemTextSafe, useLang, useStore, useT } from "../store";
-import type {
-  AppearanceSettings,
-  CoreOverride,
-  InboundSettings,
-  RoutingSettings,
-  SettingsGroupId,
-  StartupSettings,
-  SubscriptionSettings,
-} from "../lib/types";
-import { api, resetPreviewData, toProblem, type BackupPreview } from "../lib/api";
+import type { Language, LogEntry, LogLevel, SettingsGroupId, SettingsView, Theme } from "../lib/types";
+import { defaultPacUrl, categories, categoryOf, invalidField, resolveDraft, type Category, type SettingsDraft } from "../lib/settings";
+import { api, toProblem, type BackupPreview } from "../lib/api";
 import { isPreview } from "../lib/api";
 import type { RuleApplication, RuleView } from "../lib/types";
 
-type EditableGroup = Exclude<SettingsGroupId, "advanced">;
-type Group = EditableGroup | "diagnostics";
-
-const groups: Array<{ id: Group; labelKey: string }> = [
-  { id: "startup", labelKey: "settings.group.startup" },
-  { id: "inbound", labelKey: "settings.group.inbound" },
-  { id: "routing", labelKey: "settings.group.routing" },
-  { id: "subscription", labelKey: "settings.group.subscription" },
-  { id: "appearance", labelKey: "settings.group.appearance" },
-  { id: "diagnostics", labelKey: "settings.group.maintenance" },
-];
-
-interface GroupDraft {
-  startup: StartupSettings;
-  inbound: InboundSettings;
-  routing: RoutingSettings;
-  subscription: SubscriptionSettings;
-  appearance: AppearanceSettings;
-}
-
-
-const RULE_KINDS = ["domain", "domain-suffix", "ip-cidr", "process", "geoip", "geosite"] as const;
+// The retired process rule stays visible in old rows but cannot be added.
+const RULE_KINDS = ["domain", "domain-suffix", "ip-cidr", "geo-ip", "geo-site"] as const;
 const RULE_ACTIONS = ["direct", "proxy", "block"] as const;
 
-function PacUpdate() {
+// Same tables as the backend (singport-domain::FIXED_DIRECT_CIDRS / LAN_DIRECT_CIDRS).
+const FIXED_EXCEPTIONS = ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"];
+const LAN_EXCEPTIONS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
+
+interface ParsedCidr {
+  v6: boolean;
+  value: bigint;
+  bits: number;
+}
+
+function parseCidr(text: string): ParsedCidr | null {
+  const [ip, bitText, extra] = text.trim().split("/");
+  if (!ip || !bitText || extra !== undefined) return null;
+  const bits = Number(bitText);
+  if (!Number.isInteger(bits)) return null;
+  if (ip.includes(":")) {
+    if (bits < 0 || bits > 128) return null;
+    const halves = ip.toLowerCase().split("::");
+    if (halves.length > 2) return null;
+    const head = halves[0] ? halves[0].split(":") : [];
+    const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+    if (halves.length === 1 && head.length !== 8) return null;
+    if (head.length + tail.length > 7 && halves.length === 2) return null;
+    const groups = [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill("0"), ...tail];
+    if (groups.length !== 8) return null;
+    let value = 0n;
+    for (const group of groups) {
+      if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+      value = (value << 16n) | BigInt(parseInt(group, 16));
+    }
+    return { v6: true, value, bits };
+  }
+  if (bits < 0 || bits > 32) return null;
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0n;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const byte = Number(part);
+    if (byte > 255) return null;
+    value = (value << 8n) | BigInt(byte);
+  }
+  return { v6: false, value, bits };
+}
+
+function cidrsOverlap(a: ParsedCidr, b: ParsedCidr): boolean {
+  if (a.v6 !== b.v6) return false;
+  const total = a.v6 ? 128 : 32;
+  const prefix = Math.min(a.bits, b.bits);
+  const mask = prefix === 0 ? 0n : ((1n << BigInt(total)) - 1n) ^ ((1n << BigInt(total - prefix)) - 1n);
+  return (a.value & mask) === (b.value & mask);
+}
+
+/** Whether a proxy/block IP rule is hidden behind an infrastructure exception. */
+function shadowedException(kind: string, value: string, action: string, bypassLocal: boolean): "fixed" | "lan" | null {
+  if (kind !== "ip-cidr" || action === "direct") return null;
+  const network = parseCidr(value);
+  if (!network) return null;
+  const overlapsAny = (list: string[]) =>
+    list.some((item) => {
+      const other = parseCidr(item);
+      return other !== null && cidrsOverlap(network, other);
+    });
+  if (overlapsAny(FIXED_EXCEPTIONS)) return "fixed";
+  if (bypassLocal && overlapsAny(LAN_EXCEPTIONS)) return "lan";
+  return null;
+}
+
+function PacUpdate({ pending }: { pending: boolean }) {
   const t = useT();
   const lang = useLang();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState("");
   async function update() {
+    if (isPreview) {
+      setResult(t("settings.pac.preview"));
+      return;
+    }
     setBusy(true);
     setResult("");
     try {
@@ -61,11 +107,13 @@ function PacUpdate() {
     }
   }
   return (
-    <Field label={t("settings.pac")} hint={t("settings.pac.hint")}>
-      <button type="button" className="btn btn-outline btn-sm" disabled={busy} onClick={() => void update()}>
+    <Field label={t("settings.pac")} inline hint={<>
+      {t(pending ? "settings.pacPending" : "settings.pac.hint")}
+      {!pending && result && <span role="status" style={{ display: "block" }}>{result}</span>}
+    </>}>
+      <button type="button" className="btn btn-outline btn-sm" disabled={busy || pending} onClick={() => void update()}>
         {t("settings.pac.update")}
       </button>
-      {result ? <p role="status" className="field-hint">{result}</p> : null}
     </Field>
   );
 }
@@ -74,24 +122,49 @@ function applicationName(path: string) {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
+function appKey(app: RuleApplication) {
+  return app.name !== undefined ? `name:${app.name}` : `path:${app.path ?? ""}`;
+}
+
+function appLabel(app: RuleApplication) {
+  return app.name !== undefined ? app.name : applicationName(app.path ?? "");
+}
+
+/** Canonical paths may carry the Windows verbatim prefix; hide it from people. */
+function displayPath(path: string) {
+  return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/i, "");
+}
+
+const RULE_KIND_LABELS: Record<string, string> = {
+  domain: "domain",
+  "domain-suffix": "domainSuffix",
+  "ip-cidr": "ipCidr",
+  process: "process",
+  "geo-ip": "geoip",
+  "geo-site": "geosite",
+  geoip: "geoip",
+  geosite: "geosite",
+};
+
 function ruleKindLabel(t: ReturnType<typeof useT>, kind: string) {
-  return t(`settings.rules.kind.${kind.replace(/-([a-z])/g, (_, c) => c.toUpperCase())}`);
+  return t(`settings.rules.kind.${RULE_KIND_LABELS[kind] ?? kind}`);
 }
 
 function RulesEditor() {
   const t = useT();
   const rules = useStore((state) => state.rules);
-  const connection = useStore((state) => state.snapshot?.connection);
   const toggleRule = useStore((state) => state.toggleRule);
   const removeRule = useStore((state) => state.removeRule);
   const [editor, setEditor] = useState<RuleView | "new" | null>(null);
   const close = useCallback(() => setEditor(null), []);
+  const hasApplicationRules = rules.some((rule) => (rule.applications?.length ?? 0) > 0);
   return (
     <div className="rules-block">
       <div className="rules-head">
         <div>
           <p className="field-label">{t("settings.rules.title")} <span className="badge" data-tone="active">{rules.length}</span></p>
           <p className="field-hint">{t("settings.rules.hint")}</p>
+          {hasApplicationRules ? <p className="field-hint">{t("settings.rules.applicationsHint")}</p> : null}
         </div>
         <button type="button" className="btn btn-outline btn-sm" onClick={() => setEditor("new")}>{t("settings.rules.add")}</button>
       </div>
@@ -103,11 +176,22 @@ function RulesEditor() {
             <li key={rule.id} className="rules-row" data-disabled={!rule.enabled || undefined}>
               <Toggle checked={rule.enabled} label={t("settings.rules.enabled")} onChange={(checked) => void toggleRule(rule.id, checked)} />
               <span className="rules-kind">{ruleKindLabel(t, rule.kind)}
-                {rule.enabled && (rule.applications?.length || rule.kind === "process") && (connection?.mode !== "tun" || connection.policy !== "rule" || rule.kind === "process") ? <span className="field-hint">{t("settings.rules.unsupported")}</span> : null}
+                {rule.kind === "process" ? (
+                  <>
+                    <span className="badge" data-tone="warn">{t("settings.rules.processDeprecated")}</span>
+                    <span className="field-hint">{t("settings.rules.processDeprecatedHint")}</span>
+                  </>
+                ) : null}
+                {rule.inactiveReason && rule.kind !== "process" ? (
+                  <>
+                    <span className="badge" data-tone="warn">{t("settings.rules.inactive")}</span>
+                    <span className="field-hint">{rule.inactiveReason}</span>
+                  </>
+                ) : null}
               </span>
               <span className="mono rules-value">{rule.value}</span>
-              <span className="mono rules-value" aria-label={t("settings.rules.application")} title={rule.applications?.map((app) => app.path).join("\n")}>
-                {rule.applications?.length ? rule.applications.map((app) => applicationName(app.path)).join(", ") : "*"}
+              <span className="mono rules-value" aria-label={t("settings.rules.application")} title={rule.applications?.map((app) => app.path ?? app.name ?? "").join("\n")}>
+                {rule.applications?.length ? rule.applications.map((app) => (app.name !== undefined ? `name:${app.name}` : applicationName(app.path ?? ""))).join(", ") : "*"}
               </span>
               <span className="badge" data-tone={rule.action === "block" ? "danger" : rule.action === "direct" ? "ok" : "active"}>
                 {t(`settings.rules.action.${rule.action}`)}
@@ -137,24 +221,32 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
   const addRule = useStore((state) => state.addRule);
   const updateRule = useStore((state) => state.updateRule);
   const [saving, setSaving] = useState(false);
+  const bypassLocal = useStore((state) => state.snapshot?.settings.inbound.bypassLocal ?? true);
   const [kind, setKind] = useState(rule?.kind ?? "domain-suffix");
   const [value, setValue] = useState(rule?.value ?? "");
   const [action, setAction] = useState(rule?.action ?? "direct");
+  const shadow = shadowedException(kind, value, action, bypassLocal);
 
   const [candidates, setCandidates] = useState<RuleApplication[]>(rule?.applications ?? []);
   const [selected, setSelected] = useState<RuleApplication[]>(rule?.applications ?? []);
   const [picking, setPicking] = useState(false);
   const [pickerError, setPickerError] = useState("");
+  const [nameInput, setNameInput] = useState("");
+  // A name still in the input must never silently widen the saved rule to all apps.
+  const pending = nameInput.trim();
+  const applications = pending && !selected.some((item) => item.name === pending)
+    ? [...selected, { name: pending }] : selected;
+  const invalidWildcard = value.trim() === "*" && (kind !== "domain" || !applications.length);
+  const cannotSave = saving || picking || !value.trim() || invalidWildcard;
 
   const pick = async () => {
     setPicking(true);
     setPickerError("");
     try {
       const found = await api.pickRuleApplications();
-      const main = found[0];
-      if (!main) return;
-      setCandidates((current) => [...new Map([...current, ...found].map((app) => [app.path, app])).values()]);
-      setSelected((current) => [...current.filter((app) => app.path !== main.path), main]);
+      if (found.length === 0) return;
+      setCandidates((current) => [...new Map([...current, ...found].map((app) => [appKey(app), app])).values()]);
+      setSelected((current) => [...new Map([...current, ...found].map((app) => [appKey(app), app])).values()]);
     } catch (error) {
       setPickerError(problemTextSafe(useStore.getState().lang, toProblem(error)));
     } finally {
@@ -162,11 +254,21 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
     }
   };
 
+  const addProcessName = () => {
+    const name = nameInput.trim();
+    if (!name) return;
+    const app: RuleApplication = { name };
+    const key = appKey(app);
+    setCandidates((current) => (current.some((item) => appKey(item) === key) ? current : [...current, app]));
+    setSelected((current) => (current.some((item) => appKey(item) === key) ? current : [...current, app]));
+    setNameInput("");
+  };
+
   const submit = async () => {
-    if (saving || picking || !value.trim()) return;
+    if (cannotSave) return;
     setSaving(true);
     try {
-      const ok = rule ? await updateRule(rule.id, kind, value, action, selected) : await addRule(kind, value, action, selected);
+      const ok = rule ? await updateRule(rule.id, kind, value, action, applications) : await addRule(kind, value, action, applications);
       if (ok) onClose();
     } finally {
       setSaving(false);
@@ -180,7 +282,7 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
     <Modal title={t(rule ? "settings.rules.edit" : "settings.rules.add")} onClose={close}
       footer={<>
         <button type="button" className="btn btn-outline" onClick={close} disabled={saving || picking}>{t("common.cancel")}</button>
-        <button type="submit" form="custom-rule-form" className="btn btn-primary" disabled={saving || picking || !value.trim()}>{t("settings.rules.save")}</button>
+        <button type="submit" form="custom-rule-form" className="btn btn-primary" disabled={cannotSave}>{t("settings.rules.save")}</button>
       </>}
     >
       <form id="custom-rule-form" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
@@ -208,51 +310,182 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
           options={RULE_ACTIONS.map((item) => ({ value: item, label: t(`settings.rules.action.${item}`) }))}
         />
       </div>
+      {shadow ? <p className="field-hint" role="status">{t("settings.rules.shadowHint")}</p> : null}
       <div className="rule-app-picker">
         <span className="field-label">{t("settings.rules.application")}</span>
-        <span className="mono">{selected.length || "*"}</span>
+        <span className="mono">{applications.length || t("settings.rules.allApps")}</span>
         <button type="button" className="btn btn-outline btn-sm" disabled={picking || api.kind === "mock"} onClick={() => void pick()}>
           {t("settings.rules.pickApplication")}
         </button>
+        <input
+          className="control control-mono"
+          style={{ maxWidth: 220 }}
+          aria-label={t("settings.rules.namePlaceholder")}
+          placeholder={t("settings.rules.namePlaceholder")}
+          value={nameInput}
+          onChange={(event) => setNameInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              addProcessName();
+            }
+          }}
+        />
+        <button type="button" className="btn btn-outline btn-sm" disabled={!nameInput.trim()} onClick={addProcessName}>
+          {t("settings.rules.addName")}
+        </button>
+        {applications.length > 0 && (kind !== "domain" || value !== "*") ? (
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => {
+            setKind("domain");
+            setValue("*");
+          }}>{t("settings.rules.anyTarget")}</button>
+        ) : null}
         {candidates.length > 0 ? (
           <div className="rule-app-candidates">
             {candidates.map((app) => (
-              <label key={app.path} title={app.path}>
+              <label key={appKey(app)} title={app.name !== undefined ? app.name : displayPath(app.path ?? "")}>
                 <input
                   type="checkbox"
-                  checked={selected.some((item) => item.path === app.path)}
+                  checked={selected.some((item) => appKey(item) === appKey(app))}
                   onChange={(event) => {
                     const checked = event.target.checked;
-                    setSelected((current) => checked ? [...current, app] : current.filter((item) => item.path !== app.path));
+                    setSelected((current) => checked ? [...current, app] : current.filter((item) => appKey(item) !== appKey(app)));
                   }}
                 />
-                <span>{applicationName(app.path)}<small className="mono">{app.path}</small></span>
+                <span>
+                  <span className="badge" data-tone={app.name !== undefined ? "active" : "ok"} style={{ marginRight: 6 }}>
+                    {t(app.name !== undefined ? "settings.rules.matchName" : "settings.rules.matchPath")}
+                  </span>
+                  {appLabel(app)}
+                  <small className="mono">{app.name !== undefined ? app.name : displayPath(app.path ?? "")}</small>
+                </span>
               </label>
             ))}
           </div>
         ) : null}
         {pickerError ? <p className="field-hint" role="alert">{pickerError}</p> : null}
       </div>
-      <p className="field-hint">{t("settings.rules.applicationPending")}</p>
+      <p className="field-hint" role="status">{t(invalidWildcard ? "settings.rules.invalidWildcard" : "settings.rules.applicationPending")}</p>
       </form>
     </Modal>
   );
 }
 
-function Maintenance() {
+function RecentLogs() {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
+  return <>
+    <Field label={t("settings.recentLogs")} inline>
+      <button className="btn btn-outline btn-sm" type="button" onClick={() => setOpen(true)}>
+        {t("settings.showLogs")}
+      </button>
+    </Field>
+    {open && <LogDialog onClose={close} />}
+  </>;
+}
+
+function LogDialog({ onClose }: { onClose: () => void }) {
+  const t = useT();
+  const lang = useLang();
+  const [entries, setEntries] = useState<LogEntry[]>([]);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(true);
+  useEffect(() => {
+    if (!pending) return;
+    let active = true;
+    api.logs(100).then(rows => {
+      if (active) {
+        setEntries([...rows].reverse());
+        setError("");
+      }
+    }).catch(reason => {
+      if (active) setError(problemTextSafe(lang, toProblem(reason)));
+    }).finally(() => { if (active) setPending(false); });
+    return () => { active = false; };
+  }, [pending, lang]);
+  return <Modal title={t("settings.recentLogs")} subtitle={t("settings.logHint")} onClose={onClose}
+    footer={<button type="button" className="btn btn-outline btn-sm" onClick={() => setPending(true)} disabled={pending}>
+      <Icon name="refresh" size={14} className={pending ? "spin" : undefined} />
+      {t("common.refresh")}
+    </button>}>
+    {error ? <p role="alert">{error}</p> : entries.length === 0 ?
+      <p role="status">{t(pending ? "common.loading" : "settings.emptyLogs")}</p> :
+      <ol className="prefs-logs mono">{entries.map(row =>
+        <li key={row.seq}>
+          <time dateTime={new Date(row.ts).toISOString()}>{new Date(row.ts).toLocaleString(lang)}</time>
+          <span className="badge" data-tone={row.level === "error" ? "danger" : row.level}>{t("settings.log." + row.level)}</span>
+          {row.target}
+          <p>{row.message}</p>
+        </li>)}</ol>}
+  </Modal>;
+}
+
+function TunDeployment() {
+  const t = useT();
+  const refresh = useStore(state => state.refresh);
+  const toast = useStore(state => state.toast);
+  const [pending, setPending] = useState(false);
+  return <Field label={t("maintenance.tun")} hint={t("maintenance.tunHint")} inline>
+    <button type="button" className="btn btn-outline btn-sm" disabled={pending} onClick={async () => {
+      setPending(true);
+      try {
+        await api.deployTun();
+        await refresh();
+        toast("ok", t("maintenance.tunDeployed"));
+      } catch (error) {
+        toast("danger", t("maintenance.failed"), problemTextSafe(useStore.getState().lang, toProblem(error)));
+      } finally { setPending(false); }
+    }}>{t("maintenance.tunDeploy")}</button>
+  </Field>;
+}
+
+function AppUpdates() {
+  const t = useT();
+  const [enabled, setEnabled] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [version, setVersion] = useState<string | null>(null);
+  const toast = useStore(state => state.toast);
+  useEffect(() => { void api.updatesConfigured().then(setEnabled).catch(() => {}); }, []);
+  async function run(install: boolean) {
+    setPending(true);
+    try {
+      if (install && version) {
+        await api.installUpdate(version);
+      } else {
+        const available = await api.checkUpdate();
+        setVersion(available);
+        if (!available) toast("ok", t("maintenance.upToDate"));
+      }
+    } catch (error) {
+      toast("danger", t("maintenance.failed"), problemTextSafe(useStore.getState().lang, toProblem(error)));
+    } finally {
+      setPending(false);
+    }
+  }
+  const hint = !enabled ? t("maintenance.unconfigured")
+    : version ? t("maintenance.updateAvailable") + " · " + version : t("maintenance.updateHint");
+  return <Field label={t("maintenance.update")} hint={hint} inline>
+    <button type="button" className="btn btn-outline btn-sm" disabled={!enabled || pending} onClick={() => void run(false)}>
+      {pending ? t("maintenance.working") : t("maintenance.check")}
+    </button>
+    {version && <button type="button" className="btn btn-solid btn-sm" disabled={pending} onClick={() => void run(true)}>
+      {t("maintenance.install")}
+    </button>}
+  </Field>;
+}
+
+function Maintenance({ dirty }: { dirty: boolean }) {
   const t = useT();
   const refresh = useStore((state) => state.refresh);
   const phase = useStore((state) => state.snapshot?.connection.phase);
   const [backup, setBackup] = useState<BackupPreview | null>(null);
-  const [enabled, setEnabled] = useState(false);
-  const [version, setVersion] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [remote, setRemote] = useState(false);
   const [url, setUrl] = useState("");
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [status, setStatus] = useState("");
-  useEffect(() => { void api.updatesConfigured().then(setEnabled).catch(() => {}); }, []);
   const run = async (operation: () => Promise<void>) => {
     setPending(true);
     setStatus("");
@@ -266,7 +499,7 @@ function Maintenance() {
     <>
       <div className="field">
         <div>
-          <div className="field-label">{t("maintenance.backup")}</div>
+          <div className="field-label">{t("maintenance.local")}</div>
           <p className="field-hint">{t("maintenance.backupHint")}</p>
         </div>
         <div className="field-control is-inline" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -323,34 +556,17 @@ function Maintenance() {
           <div>
             <b>{t("maintenance.restore")}</b>
             <p className="field-hint">{t("maintenance.restoreHint")} · {backup.summary.rules}</p>
+            {dirty && <p className="field-hint">{t("settings.restoreDirty")}</p>}
             {phase !== "disconnected" ? <p className="field-hint">{t("maintenance.disconnectFirst")}</p> : null}
           </div>
           <div className="field-control is-inline" style={{ display: "flex", gap: 8 }}>
             <button className="btn btn-outline btn-sm" disabled={pending} onClick={() => setBackup(null)}>{t("common.cancel")}</button>
-            <button className="btn btn-solid btn-sm" disabled={pending || phase !== "disconnected"} onClick={() => void run(async () => {
+            <button className="btn btn-solid btn-sm" disabled={pending || dirty || phase !== "disconnected"} onClick={() => void run(async () => {
               const added = await api.applyBackup(backup.content);
               setBackup(null);
               await refresh();
               setStatus(t("maintenance.restored") + " · " + added);
             })}>{t("common.confirm")}</button>
-          </div>
-        </div>
-      ) : null}
-      {enabled ? (
-        <div className="field">
-          <div>
-            <div className="field-label">{t("maintenance.update")}</div>
-            <p className="field-hint">{version ? t("maintenance.updateAvailable") + " · " + version : t("maintenance.updateHint")}</p>
-          </div>
-          <div className="field-control is-inline" style={{ display: "flex", gap: 8 }}>
-            <button className="btn btn-outline btn-sm" disabled={pending} onClick={() => void run(async () => {
-              const available = await api.checkUpdate();
-              setVersion(available);
-              if (!available) setStatus(t("maintenance.upToDate"));
-            })}>{t("maintenance.check")}</button>
-            {version ? <button className="btn btn-solid btn-sm" disabled={pending} onClick={() => void run(async () => {
-              await api.installUpdate(version);
-            })}>{t("maintenance.install")}</button> : null}
           </div>
         </div>
       ) : null}
@@ -361,408 +577,328 @@ function Maintenance() {
 
 export function SettingsPage() {
   const t = useT();
-  const lang = useLang();
   const snapshot = useStore((state) => state.snapshot);
   const busy = useStore((state) => state.busy);
   const saveSettings = useStore((state) => state.saveSettings);
+  const [confirmReset, setConfirmReset] = useState(false);
   const resetSettings = useStore((state) => state.resetSettings);
   const probeCores = useStore((state) => state.probeCores);
   const installCore = useStore((state) => state.installCore);
-  const [group, setGroup] = useStoredState<Group>("v2rayr.settings.group", "inbound");
-  const [search, setSearch] = useStoredState("v2rayr.settings.search", "");
-  const [drafts, setDrafts] = useStoredState<Partial<GroupDraft>>("v2rayr.settings.drafts", {});
-
-  const settings = snapshot?.settings;
-  if (!settings || !snapshot) return <div className="page" />;
-
-  const draftOf = <K extends keyof GroupDraft>(key: K): GroupDraft[K] =>
-    (drafts[key] as GroupDraft[K] | undefined) ?? (settings[key] as GroupDraft[K]);
-
-  const patch = <K extends keyof GroupDraft>(key: K, values: Partial<GroupDraft[K]>) => {
-    setDrafts((current) => ({
-      ...current,
-      [key]: { ...(current[key] ?? settings[key]), ...values } as GroupDraft[K],
-    }));
-  };
-
+  const [savedGroup, setGroup] = useStoredState<string>("singport.settings.group", "general");
+  const [drafts, setDrafts] = useStoredState<SettingsDraft>("singport.settings.drafts", {});
+  const [search, setSearch] = useState("");
+  const [dnsOpen, setDnsOpen] = useState(false);
+  const page = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState<Partial<Record<Category, boolean>>>({});
+  const advancedPanel = useRef<HTMLDivElement>(null);
+  if (!snapshot) return <div className="page" />;
+  const { settings } = snapshot;
+  const { values, patches, count } = resolveDraft(settings, drafts);
+  const { startup, inbound, subscription, appearance, routing, advanced } = values;
+  const category = categoryOf(savedGroup);
   const term = search.trim().toLowerCase();
-
-  const matches = (...keys: string[]): boolean =>
-    term.length === 0 || keys.some((key) => t(key).toLowerCase().includes(term));
-
+  const invalid = invalidField(values);
+  const showDns = dnsOpen || !!term || invalid === "settings.dnsServers";
+  const saving = busy === "settings";
+  const reconnect = snapshot.connection.phase === "connected" &&
+    patches.some(({ group }) => ["advanced", "inbound", "routing"].includes(group));
+  const patch = <K extends SettingsGroupId>(key: K, fields: Partial<SettingsView[K]>) => {
+    setDrafts((current) => {
+      const edits = { ...current[key], ...fields };
+      for (const field of Object.keys(fields) as (keyof SettingsView[K])[]) {
+        if (JSON.stringify(fields[field]) === JSON.stringify(settings[key][field])) delete edits[field];
+      }
+      return { ...current, [key]: edits };
+    });
+  };
+  const selectCategory = (tab: Category) => {
+    setGroup(tab);
+    setSearch("");
+    page.current?.scrollTo(0, 0);
+  };
   const save = async () => {
-    if (activeGroup === "diagnostics") return;
-    const key = activeGroup;
-    const ok = await saveSettings([{ group: key, values: draftOf(key) as unknown as Record<string, unknown> }]);
-    if (ok) {
-      setDrafts((current) => {
-        const next = { ...current };
-        delete next[key];
-        return next;
-      });
-    }
+    if (await saveSettings(patches)) setDrafts({});
+  };
+  const results: ReactNode[] = [];
+  const extras: ReactNode[] = [];
+  const showAdvanced = !!expanded[category];
+  const toggleAdvanced = () => {
+    setExpanded(previous => ({ ...previous, [category]: !previous[category] }));
+    if (showAdvanced) page.current?.scrollTo(0, 0);
+    else requestAnimationFrame(() => advancedPanel.current?.scrollIntoView({ block: "start" }));
+  };
+  const item = (keys: string[], content: ReactNode) => ({ keys, content });
+  const labels = (key: string, hint?: string) => [key, ...(hint ? [hint] : [])];
+  const toggle = (key: string, value: boolean, change: (v: boolean) => void, hint?: string) =>
+    item(labels(key, hint), <Field label={t(key)} hint={hint && t(hint)} inline>
+      <Toggle checked={value} label={t(key)} onChange={change} />
+    </Field>);
+  const number = (key: string, value: number, change: (v: number) => void, min: number, max: number, hint?: string) =>
+    item(labels(key, hint), <Field label={t(key)} hint={invalid === key
+      ? <span className="prefs-danger">{t("settings.validRange", { min: min || 1024, max })}</span>
+      : hint && t(hint)} htmlFor={key}>
+      <input id={key} className="control control-mono" type="number" min={min} max={max}
+        aria-invalid={invalid === key} placeholder={min === 0 ? t("settings.autoPort") : undefined} value={value || ""} onChange={(e) => change(Number(e.target.value))} />
+    </Field>);
+  const choice = <V extends string>(key: string, value: V, change: (v: V) => void, options: [V, string][]) =>
+    item([key, ...options.map(([, label]) => label)], <Field label={t(key)} htmlFor={key}>
+      <Select id={key} label={t(key)} value={value} onChange={change}
+        options={options.map(([value, label]) => ({ value, label: t(label) }))} />
+    </Field>);
+  const section = (tab: Category, title: string, icon: IconName, items: ReturnType<typeof item>[], extra = false) => {
+    if (!term && tab !== category) return;
+    const tabLabel = t(`settings.tab.${tab}`);
+    const matches = (key: string) => t(key).toLowerCase().includes(term);
+    const wholeSection = !term || matches(title) || tabLabel.toLowerCase().includes(term)
+      || (extra && matches("settings.group.advanced"));
+    const hits = items.filter(({ keys }) => wholeSection || keys.some(matches));
+    if (!hits.length) return;
+    const target = extra && !term ? extras : results;
+    target.push(
+      <section key={title} className="panel prefs-section" data-forward={title === "forward.title" || undefined}>
+        {(title !== "forward.title" || term) && <h2 className="prefs-heading">
+          <Icon name={icon} size={17} />
+          {title !== "forward.title" && t(title)}
+          {term && <span className="badge">{tabLabel}{extra && ` · ${t("settings.group.advanced")}`}</span>}
+        </h2>}
+        <div className="prefs-fields">{hits.map(({ keys, content }) =>
+          <Fragment key={keys[0]}>{content}</Fragment>)}</div>
+      </section>,
+    );
   };
 
-  const groupsWithMatches = useMemo(() => {
-    if (!term) return null;
-    const hit = (keys: string[]) => keys.some((key) => t(key).toLowerCase().includes(term));
-    return new Set<Group>(
-      [
-        hit(["settings.launchAtLogin", "settings.connectOnLaunch", "settings.closeToTray"]) ? "startup" : null,
-        hit(["settings.mixedPort", "settings.bypassLocal", "settings.bypassExtra", "settings.allowLan", "settings.lanBind", "settings.dokodemo"]) ? "inbound" : null,
-        hit(["settings.ruleSet", "settings.blockAds", "settings.dnsServers", "settings.rules", "settings.pac"]) ? "routing" : null,
-        hit(["settings.interval"]) ? "subscription" : null,
-        hit(["settings.theme", "settings.language", "settings.compact", "settings.reduceMotion"]) ? "appearance" : null,
-        hit(["settings.cores", "settings.paths", "settings.reset", "settings.version", "maintenance.backup", "maintenance.update"]) ? "diagnostics" : null,
-      ].filter((value): value is Group => value !== null),
-    );
-  }, [term, lang, t]);
+  section("general", "settings.group.startup", "power", [
+    toggle("settings.launchAtLogin", startup.launchAtLogin, launchAtLogin => patch("startup", { launchAtLogin })),
+    toggle("settings.connectOnLaunch", startup.connectOnLaunch, connectOnLaunch => patch("startup", { connectOnLaunch }), "settings.connectOnLaunch.hint"),
+    toggle("settings.startMinimized", startup.startMinimized, startMinimized => patch("startup", { startMinimized })),
+    toggle("settings.closeToTray", startup.closeToTray, closeToTray => patch("startup", { closeToTray }), "settings.trayHint"),
+  ]);
+  section("general", "settings.group.appearance", "sun", [
+    choice<Theme>("settings.theme", appearance.theme, theme => patch("appearance", { theme }),
+      [["system","settings.theme.system"], ["light","settings.theme.light"], ["dark","settings.theme.dark"]]),
+    choice<Language>("settings.language", appearance.language, language => patch("appearance", { language }),
+      [["system","settings.language.system"], ["zh-cn","settings.language.zh"], ["en-us","settings.language.en"]]),
+  ]);
+  section("general", "settings.desktopOptions", "sliders", [
+    toggle("settings.compact", appearance.compact, compact => patch("appearance", { compact }), "settings.compact.hint"),
+    toggle("settings.reduceMotion", appearance.reduceMotion, reduceMotion => patch("appearance", { reduceMotion })),
+  ], true);
 
-  const showGroup = (id: Group): boolean => !term || (groupsWithMatches?.has(id) ?? false);
-  const activeGroup = showGroup(group) ? group : groups.find((entry) => showGroup(entry.id))?.id ?? "inbound";
-
-  const dirty = activeGroup !== "diagnostics" && drafts[activeGroup] !== undefined;
-  const body = (() => {
-    switch (activeGroup) {
-      case "startup": {
-        const value = draftOf("startup");
-        return (
-          <>
-            {matches("settings.launchAtLogin", "settings.launchAtLogin.hint") ? (
-              <Field label={t("settings.launchAtLogin")} hint={t("settings.launchAtLogin.hint")} inline htmlFor="launch-at-login">
-                <Toggle
-                  checked={value.launchAtLogin}
-                  label={t("settings.launchAtLogin")}
-                  onChange={(checked) => patch("startup", { launchAtLogin: checked })}
-                />
-              </Field>
-            ) : null}
-            {matches("settings.connectOnLaunch", "settings.connectOnLaunch.hint") ? (
-              <Field label={t("settings.connectOnLaunch")} hint={t("settings.connectOnLaunch.hint")} inline>
-                <Toggle checked={value.connectOnLaunch} label={t("settings.connectOnLaunch")} onChange={(checked) => patch("startup", { connectOnLaunch: checked })} />
-              </Field>
-            ) : null}
-            {matches("settings.closeToTray") ? (
-              <Field label={t("settings.closeToTray")} inline>
-                <Toggle checked={value.closeToTray} label={t("settings.closeToTray")} onChange={(checked) => patch("startup", { closeToTray: checked })} />
-              </Field>
-            ) : null}
-          </>
-        );
-      }
-      case "inbound": {
-        const value = draftOf("inbound");
-        return (
-          <>
-            {matches("settings.mixedPort", "settings.mixedPort.hint") ? (
-              <Field label={t("settings.mixedPort")} hint={t("settings.mixedPort.hint")} htmlFor="mixed-port">
-                <input
-                  id="mixed-port"
-                  className="control control-mono"
-                  type="number"
-                  min={0}
-                  max={65535}
-                  value={value.mixedPort}
-                  onChange={(event) => patch("inbound", { mixedPort: Number(event.target.value) })}
-                />
-              </Field>
-            ) : null}
-            <p className="field-hint">{t("settings.rules.bypassLegacy")}</p>
-            {matches("settings.allowLan", "settings.allowLan.hint", "settings.lanBind") ? (
-              <Field label={t("settings.allowLan")} hint={t("settings.allowLan.hint")} inline>
-                <Toggle checked={value.allowLan} label={t("settings.allowLan")} onChange={(checked) => patch("inbound", { allowLan: checked })} />
-              </Field>
-            ) : null}
-            {value.allowLan && matches("settings.lanBind", "settings.allowLan") ? (
-              <Field label={t("settings.lanBind")} hint={t("settings.lanBind.hint")} htmlFor="lan-bind">
-                <input id="lan-bind" className="control control-mono" value={value.lanBind ?? ""}
-                  placeholder="192.168.1.20" onChange={(event) => patch("inbound", { lanBind: event.target.value })} />
-              </Field>
-            ) : null}
-            {matches("settings.dokodemo", "settings.dokodemo.hint") ? (
-              <details open={Boolean(term || value.dokodemoListenPort)}>
-                <summary className="field-label">{t("settings.dokodemo")}</summary>
-                <Field label={t("settings.dokodemo.listen")} hint={t("settings.dokodemo.hint")} htmlFor="dokodemo-listen">
-                  <input id="dokodemo-listen" className="control" type="number" min={0} max={65535}
-                    value={value.dokodemoListenPort}
-                    onChange={(event) => patch("inbound", { dokodemoListenPort: Number(event.target.value) })} />
-                </Field>
-                {value.dokodemoListenPort ? (
-                  <>
-                    <Field label={t("settings.dokodemo.address")} htmlFor="dokodemo-address">
-                      <input id="dokodemo-address" className="control" value={value.dokodemoAddress}
-                        onChange={(event) => patch("inbound", { dokodemoAddress: event.target.value })} />
-                    </Field>
-                    <Field label={t("settings.dokodemo.port")} htmlFor="dokodemo-port">
-                      <input id="dokodemo-port" className="control" type="number" min={1} max={65535}
-                        value={value.dokodemoTargetPort}
-                        onChange={(event) => patch("inbound", { dokodemoTargetPort: Number(event.target.value) })} />
-                    </Field>
-                  </>
-                ) : null}
-              </details>
-            ) : null}
-          </>
-        );
-      }
-      case "routing": {
-        const value = draftOf("routing");
-        return (
-          <>
-            <p className="field-hint">{t("settings.rules.explicit")}</p>
-            {matches("settings.dnsServers", "settings.dnsServers.hint") ? (
-              <details open={Boolean(term || value.dnsServers.trim())}>
-                <summary className="field-label" style={{ cursor: "pointer", padding: "14px 0" }}>{t("settings.customDns")}</summary>
-              <Field label={t("settings.dnsServers")} hint={t("settings.dnsServers.hint")} htmlFor="dns-servers">
-                <textarea
-                  id="dns-servers"
-                  className="control control-mono"
-                  value={value.dnsServers}
-                  placeholder={"1.1.1.1\nhttps://dns.google/dns-query"}
-                  onChange={(event) => patch("routing", { dnsServers: event.target.value })}
-                />
-              </Field>
-              </details>
-            ) : null}
-            {matches("settings.rules", "settings.rules.hint") ? <RulesEditor /> : null}
-            {!isPreview && matches("settings.pac", "settings.pac.hint") ? <PacUpdate /> : null}
-          </>
-        );
-      }
-      case "subscription": {
-        const value = draftOf("subscription");
-        return (
-          <>
-            {matches("settings.interval", "settings.interval.hint") ? (
-              <Field label={t("settings.interval")} hint={t("settings.interval.hint")} htmlFor="sub-interval">
-                <input
-                  id="sub-interval"
-                  className="control control-mono"
-                  type="number"
-                  min={1}
-                  max={168}
-                  value={value.intervalHours}
-                  onChange={(event) => patch("subscription", { intervalHours: Number(event.target.value) })}
-                />
-              </Field>
-            ) : null}
-          </>
-        );
-      }
-      case "appearance": {
-        const value = draftOf("appearance");
-        return (
-          <>
-            {matches("settings.theme", "settings.theme.hint") ? (
-              <Field label={t("settings.theme")} hint={t("settings.theme.hint")} htmlFor="theme">
-                <Select
-                  id="theme"
-                  label={t("settings.theme")}
-                  value={value.theme}
-                  onChange={(next) => patch("appearance", { theme: next })}
-                  options={[
-                    { value: "system", label: t("settings.theme.system") },
-                    { value: "light", label: t("settings.theme.light") },
-                    { value: "dark", label: t("settings.theme.dark") },
-                  ]}
-                />
-              </Field>
-            ) : null}
-            {matches("settings.language") ? (
-              <Field label={t("settings.language")} htmlFor="language">
-                <Select
-                  id="language"
-                  label={t("settings.language")}
-                  value={value.language}
-                  onChange={(next) => patch("appearance", { language: next })}
-                  options={[
-                    { value: "system", label: t("settings.language.system") },
-                    { value: "zh-cn", label: t("settings.language.zh") },
-                    { value: "en-us", label: t("settings.language.en") },
-                  ]}
-                />
-              </Field>
-            ) : null}
-            {matches("settings.compact", "settings.compact.hint") ? (
-              <Field label={t("settings.compact")} hint={t("settings.compact.hint")} inline>
-                <Toggle checked={value.compact} label={t("settings.compact")} onChange={(checked) => patch("appearance", { compact: checked })} />
-              </Field>
-            ) : null}
-            {matches("settings.reduceMotion") ? (
-              <Field label={t("settings.reduceMotion")} inline>
-                <Toggle checked={value.reduceMotion} label={t("settings.reduceMotion")} onChange={(checked) => patch("appearance", { reduceMotion: checked })} />
-              </Field>
-            ) : null}
-          </>
-        );
-      }
-      default:
-        return (
-          <>
-            <div className="field">
-              <div>
-                <div className="field-label">{t("settings.cores")}</div>
-                <p className="field-hint">{t("settings.cores.hint")}</p>
-              </div>
-              <div className="field-control" style={{ maxWidth: 360 }}>
-                <button type="button" className="btn btn-outline btn-sm" onClick={() => void probeCores()}>
-                  <Icon name="refresh" size={13} />
-                  {t("settings.cores.probe")}
-                </button>
-              </div>
-            </div>
-            {!isPreview ? <Maintenance /> : null}
-            <Field label={t("settings.cores.selection")} hint={t("settings.cores.selectionHint")} htmlFor="core-selection">
-              <select id="core-selection" className="control" disabled={busy !== null}
-                value={snapshot.settings.advanced.coreOverride}
-                onChange={(event) => void saveSettings([{
-                  group: "advanced",
-                  values: { ...snapshot.settings.advanced, coreOverride: event.target.value as CoreOverride },
-                }])}>
-                <option value="auto">{t("settings.cores.auto")}</option>
-                {snapshot.cores.map((core) => (
-                  <option key={core.kind} value={core.kind} disabled={!core.installed}>{core.kind}</option>
-                ))}
-              </select>
-            </Field>
-            {snapshot.cores.map((core) => (
-              <div key={core.kind} className="field">
-                <div>
-                  <div className="field-label" style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                    {core.kind}
-                    <span className="badge" data-tone={core.installed ? "ok" : "warn"}>
-                      {core.installed ? t("settings.cores.installed") : t("settings.cores.missing")}
-                    </span>
-                  </div>
-                  <p className="field-hint mono">{core.path ?? core.protocols.join(" / ")}</p>
-                </div>
-                <div className="field-control is-inline">
-                  {core.installed ? (
-                    <span className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>{core.version ?? "—"}</span>
-                  ) : (
-                    <button type="button" className="btn btn-outline btn-sm" disabled={busy !== null} onClick={() => void installCore(core.kind)}>
-                      {busy === "install-core" ? t("connection.installingCore") : t("settings.cores.install")}
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-            <div className="field">
-              <div>
-                <div className="field-label">{t("settings.paths")}</div>
-                <p className="field-hint mono">{snapshot.version.appVersion} · schema {snapshot.version.settingsSchema} · db {snapshot.version.dbSchema}</p>
-              </div>
-              <div className="field-control is-inline">
-                <span className="badge">API v{snapshot.version.apiVersion}</span>
-              </div>
-            </div>
-            <div className="field">
-              <div>
-                <div className="field-label">{t("settings.reset")}</div>
-                <p className="field-hint">{t("settings.version")} {snapshot.version.appVersion}</p>
-              </div>
-              <div className="field-control is-inline" style={{ display: "flex", gap: 8 }}>
-                {isPreview ? (
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { if (window.confirm(t("common.confirm") + "?")) resetPreviewData(); }}>
-                    <Icon name="refresh" size={13} /> Preview reset
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="btn btn-outline btn-sm"
-                  onClick={() => {
-                    if (window.confirm(t("settings.resetConfirm"))) void resetSettings();
-                  }}
-                >
-                  <Icon name="refresh" size={13} />
-                  {t("settings.reset")}
-                </button>
-              </div>
-            </div>
-          </>
-        );
-    }
-  })();
-
-  const groupHasContent = body && (!Array.isArray(body) ? true : body.filter(Boolean).length > 0);
-
-  return (
-    <div className="page">
-      <div className="eyebrow">{t("settings.eyebrow")}</div>
-      <h1 className="page-title">{t("settings.title")}</h1>
-      <p className="page-sub">{t("settings.subtitle")}</p>
-
-      <div style={{ marginTop: 22, maxWidth: 560 }}>
-        <SearchInput value={search} onChange={setSearch} placeholder={t("settings.search")} />
+  section("rules", "settings.group.inbound", "plug", [
+    number("settings.mixedPort", inbound.mixedPort, mixedPort => patch("inbound", { mixedPort }), 0, 65535, "settings.mixedPort.hint"),
+    toggle("settings.bypassLocal", inbound.bypassLocal, bypassLocal => patch("inbound", { bypassLocal }), "settings.bypassLocal.hint"),
+    item(["settings.lan", "settings.allowLan","settings.allowLan.hint","settings.lanBind","settings.lanBind.hint","LAN"], <>
+      <Field label={t("settings.allowLan")} hint={t("settings.allowLan.hint")} inline>
+        <Toggle checked={inbound.allowLan} label={t("settings.allowLan")} onChange={allowLan => patch("inbound", { allowLan })} />
+      </Field>
+      {inbound.allowLan && <Field label={t("settings.lanBind")} hint={t("settings.lanBind.hint")} htmlFor="lan-bind">
+        <input className="control control-mono" aria-invalid={invalid === "settings.lanBind"} id="lan-bind" placeholder="192.168.1.20" value={inbound.lanBind ?? ""}
+          onChange={e => patch("inbound", { lanBind: e.target.value })} />
+      </Field>}
+    </>),
+  ]);
+  section("rules", "settings.group.routing", "nodes", [
+    choice("settings.dnsStrategy", routing.dnsStrategy, dnsStrategy => patch("routing", { dnsStrategy }), [
+      ["prefer_ipv4","settings.prefer4"], ["prefer_ipv6","settings.prefer6"],
+      ["ipv4_only","settings.only4"], ["ipv6_only","settings.only6"],
+    ]),
+    item(["settings.dnsServers", "settings.dnsServers.hint", "settings.customDns"],
+      <div className="dns-box">
+        <button className="dns-toggle" type="button" onClick={() => setDnsOpen(!showDns)} aria-expanded={showDns} aria-controls="custom-dns"
+          disabled={!!term || invalid === "settings.dnsServers"}>
+          {t("settings.customDns")}
+          <span className="dns-meta">{routing.dnsServers.trim() ? t("settings.dnsCustom") : t("settings.dnsDefault")}</span>
+          <Icon name="chevron" size={15} />
+        </button>
+        <div id="custom-dns" hidden={!showDns}>
+          <label className="field-hint" htmlFor="dns-servers">{t("settings.dnsServers")} · {t("settings.dnsServers.hint")}</label>
+          <textarea id="dns-servers" aria-invalid={invalid === "settings.dnsServers"} rows={3} className="control control-mono" value={routing.dnsServers}
+            placeholder={"1.1.1.1\nhttps://dns.google/dns-query"} onChange={e => patch("routing", { dnsServers: e.target.value })} />
+          {routing.dnsServers && <button type="button" className="btn btn-quiet btn-sm" onClick={() => patch("routing", { dnsServers: "" })}>{t("settings.dnsReset")}</button>}
+        </div>
+      </div>),
+    item(["settings.rules.title", "settings.rules.hint", "settings.rules.application", "settings.rules.explicit"], <RulesEditor />),
+  ]);
+  section("rules", "settings.group.subscription", "rss", [
+    item(["settings.pacUrl","settings.pacDefault"], <div className="prefs-pac">
+      <div>
+        <label htmlFor="pac-url">{t("settings.pacUrl")}</label>
+        <button type="button" className="btn btn-quiet btn-sm" disabled={subscription.pacUrl === defaultPacUrl}
+          onClick={() => patch("subscription", { pacUrl: defaultPacUrl })}>{t("settings.pacDefault")}</button>
       </div>
+      <input type="url" className="control control-mono" id="pac-url" spellCheck={false} autoComplete="off"
+        value={subscription.pacUrl} onChange={e => patch("subscription", { pacUrl: e.target.value.trim() })}
+        aria-invalid={invalid === "settings.pacUrl"} />
+      {invalid === "settings.pacUrl" && <span role="alert" className="prefs-danger">{t("settings.pacInvalid")}</span>}
+    </div>),
+    toggle("settings.updateOnStart", subscription.updateOnStart, updateOnStart => patch("subscription", { updateOnStart }), "settings.updateOnStart.hint"),
+    number("settings.interval", subscription.intervalHours, intervalHours => patch("subscription", { intervalHours }), 1, 168, "settings.interval.hint"),
+    item(["settings.pac", "settings.pac.hint", "settings.pac.update"],
+      <PacUpdate key={settings.subscription.pacUrl} pending={subscription.pacUrl !== settings.subscription.pacUrl} />),
+  ]);
 
-      <div className="settings-shell" style={{ marginTop: 20 }}>
-        <nav className="settings-nav" aria-label={t("settings.title")}>
-          {groups.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              aria-current={activeGroup === entry.id}
-              style={{ opacity: showGroup(entry.id) ? 1 : 0.45 }}
-              onClick={() => setGroup(entry.id)}
-            >
-              {t(entry.labelKey)}
-            </button>
-          ))}
-        </nav>
-
-        <div className="panel settings-body">
-          <div style={{ padding: "18px 18px 0" }}>
-            <div className="settings-group-head">
-              <div>
-                <h2 className="settings-group-title">{t(groups.find((entry) => entry.id === activeGroup)?.labelKey ?? "settings.title")}</h2>
-                <p className="field-hint" style={{ marginTop: 4 }}>
-                  {activeGroup === "inbound" || activeGroup === "routing" ? t("settings.reconnectHint") : t("settings.restartHint")}
-                </p>
-              </div>
-            </div>
-            <div>
-              {groupHasContent ? body : (
-                <div className="empty">
-                  <b>{t("settings.searchEmpty")}</b>
-                  {t("settings.searchEmptyHint")}
-                </div>
-              )}
-            </div>
-          </div>
-          {activeGroup === "diagnostics" ? null : (
-            <div className="settings-foot">
-              <span className="hint">{dirty ? t("common.unsaved") : t("common.saved")}</span>
-              <div style={{ display: "flex", gap: 10 }}>
-                <button
-                  type="button"
-                  className="btn btn-outline"
-                  disabled={!dirty || busy === "settings"}
-                  onClick={() => {
-                    const key = activeGroup;
-                    setDrafts((current) => {
-                      const next = { ...current };
-                      delete next[key];
-                      return next;
-                    });
-                  }}
-                >
-                  {t("common.revert")}
-                </button>
-                <button type="button" className="btn btn-solid" disabled={!dirty || busy === "settings"} onClick={() => void save()}>
-                  {busy === "settings" ? <Icon name="refresh" size={14} className="spin" /> : null}
-                  {t(activeGroup === "inbound" || activeGroup === "routing" ? "settings.saveReconnect" : "common.save")}
-                </button>
-              </div>
-            </div>
-          )}
+  if (term && ["settings.concurrency", "speed.settings"].some(k => t(k).toLowerCase().includes(term))) {
+    results.push(
+      <section key="speedlink" className="panel prefs-section">
+        <div className="prefs-fields">
+          <Field label={t("speed.settings")} inline hint={t("settings.concurrency")}>
+            <a className="btn btn-outline btn-sm" href="#/nodes">{t("speed.toNodes")}</a>
+          </Field>
+        </div>
+      </section>,
+    );
+  }
+  section("rules", "settings.fetch", "gauge", [
+    number("settings.timeout", subscription.timeoutSecs, timeoutSecs => patch("subscription", { timeoutSecs }), 1, 120),
+    toggle("settings.keepRemoved", subscription.keepRemovedNodes, keepRemovedNodes => patch("subscription", { keepRemovedNodes }), "settings.keepRemoved.hint"),
+    item(["settings.userAgent","settings.userAgent.hint"], <Field label={t("settings.userAgent")} hint={t("settings.userAgent.hint")} htmlFor="ua">
+      <input id="ua" className="control" value={subscription.userAgent} onChange={e => patch("subscription", { userAgent: e.target.value })} />
+    </Field>),
+  ], true);
+  section("rules", "forward.title", "arrow-right", [
+    item(["forward.hint", "forward.tun", "forward.listen", "forward.address", "forward.port", "forward.policy", "forward.follow", "forward.proxy", "forward.direct"],
+      <PortForwardEditor value={advanced.portForwarding} mixedPort={inbound.mixedPort}
+        onChange={portForwarding => patch("advanced", { portForwarding })} />),
+  ], true);
+  section("core", "settings.maintenanceTitle", "clock", [
+    item(["settings.version", "API", "schema"], <Field label={t("settings.version")} inline>
+      <span className="mono">{snapshot.version.appVersion} · API {snapshot.version.apiVersion} · DB {snapshot.version.dbSchema} · Schema {snapshot.version.settingsSchema}</span>
+    </Field>),
+    item(["maintenance.update", "maintenance.check", "maintenance.install"], <AppUpdates />),
+  ]);
+  section("core", "settings.coreStatus", "gauge", [
+    item(["settings.cores", "settings.cores.install", "settings.cores.probe", "sing-box"], <>
+      <div className="field">
+        <div>
+          <div className="field-label">{t("settings.cores")}</div>
+          <p className="field-hint">{t("settings.cores.hint")}</p>
+        </div>
+        <div className="field-control" style={{ maxWidth: 360 }}>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => void probeCores()}>
+            <Icon name="refresh" size={13} />
+            {t("settings.cores.probe")}
+          </button>
         </div>
       </div>
+      {snapshot.cores.map((core) => (
+        <div key={core.kind} className="field">
+          <div>
+            <div className="field-label" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              {core.kind}
+              <span className="badge" data-tone={core.installed ? "ok" : "warn"}>
+                {core.installed ? t("settings.cores.installed") : t("settings.cores.missing")}
+              </span>
+            </div>
+            <p className="field-hint mono">{core.path ?? core.protocols.join(" / ")}</p>
+          </div>
+          <div className="field-control is-inline">
+            {core.installed ? (
+              <span className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>{core.version ?? "—"}</span>
+            ) : (
+              <button type="button" className="btn btn-outline btn-sm" disabled={busy !== null} onClick={() => void installCore(core.kind)}>
+                {busy === "install-core" ? t("connection.installingCore") : t("settings.cores.install")}
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+    </>),
+  ]);
+  section("core", "settings.logs", "tag", [
+    choice<LogLevel>("settings.logLevel", advanced.logLevel, logLevel => patch("advanced", { logLevel }),
+      (["error", "warn", "info", "debug", "trace"] as const).map(level => [level, "settings.log." + level])),
+    item(["settings.recentLogs", "settings.showLogs"], <RecentLogs />),
+  ]);
+  section("core", "settings.kernel", "sliders", [
+    toggle("settings.sniffing", advanced.sniffing, sniffing => patch("advanced", { sniffing })),
+    toggle("settings.tcpFastOpen", advanced.tcpFastOpen, tcpFastOpen => patch("advanced", { tcpFastOpen })),
+    item(["settings.mux", "settings.mux.hint", "settings.muxConcurrency"], <>
+      <Field label={t("settings.mux")} hint={t("settings.mux.hint")} inline>
+        <Toggle checked={advanced.muxEnabled} label={t("settings.mux")} onChange={muxEnabled => patch("advanced", { muxEnabled })} />
+      </Field>
+      {advanced.muxEnabled && number("settings.muxConcurrency", advanced.muxConcurrency,
+        muxConcurrency => patch("advanced", { muxConcurrency }), 1, 256).content}
+    </>),
+  ], true);
+  if (!isPreview && snapshot.tunDeployable) section("core", "settings.components", "shield", [
+    item(["settings.components", "maintenance.tun", "maintenance.tunDeploy", "maintenance.tunHint"], <TunDeployment />),
+  ], true);
 
-      <div className="origin-note">
-        <span>v2rayR / {t("settings.title")}</span>
-        <span className="mono">{t("settings.subtitle")}</span>
+  if (!isPreview) section("core", "settings.maintenance", "download", [
+    item(["maintenance.local", "maintenance.backup", "maintenance.restore", "maintenance.webdavHint", "maintenance.export", "maintenance.preview", "WebDAV"],
+      <Maintenance dirty={count > 0} />),
+  ], true);
+  section("core", "settings.defaults", "alert", [
+    item(["settings.reset"], <Field label={t("settings.reset")} hint={t("settings.resetHint")} inline>
+      <button type="button" className="btn btn-outline btn-sm prefs-danger" disabled={busy !== null}
+        onClick={() => setConfirmReset(true)}>{t("settings.reset")}</button>
+    </Field>),
+  ], true);
+
+  return (
+    <>
+      {confirmReset && <ConfirmDialog
+        message={t("settings.resetConfirm")}
+        action={t("settings.reset")}
+        onDismiss={() => setConfirmReset(false)}
+        onConfirm={async () => { if (await resetSettings()) setDrafts({}); }}
+      />}
+      <div className="page prefs-page">
+        <div className="prefs-wrap">
+          <header className="prefs-top">
+            <div className="prefs-title">
+              <h1 className="page-title">{t("settings.title")}</h1>
+              {term ? <button type="button" className="btn btn-quiet btn-sm" onClick={() => setSearch("")}>
+                <Icon name="close" size={14} />{t("settings.clearSearch")}
+              </button> : <button type="button" className="btn btn-outline btn-sm prefs-expand"
+                aria-expanded={showAdvanced} aria-controls="prefs-advanced" onClick={toggleAdvanced}>
+                <Icon name="sliders" size={14} />{t("settings.group.advanced")}<Icon name="chevron" size={14} />
+              </button>}
+            </div>
+            <div className="prefs-toolbar">
+              <div className="segmented" role="group" aria-label={t("settings.title")}>
+                {categories.map(tab =>
+                  <button key={tab} type="button" aria-pressed={!term && category === tab} onClick={() => selectCategory(tab)}>
+                    {t(`settings.tab.${tab}`)}
+                  </button>)}
+              </div>
+              <SearchInput value={search} onChange={next => { setSearch(next); page.current?.scrollTo(0, 0); }} placeholder={t("settings.search")} />
+            </div>
+          </header>
+          <div className="prefs-scroll" ref={page}>
+            <fieldset className="prefs-list" disabled={saving}>
+              {results.length ? results : <div className="panel empty">
+                <b>{t("settings.searchEmpty")}</b>
+                {t("settings.searchEmptyHint")}
+              </div>}
+              {!term && <div ref={advancedPanel} id="prefs-advanced" hidden={!showAdvanced}>
+                {showAdvanced && <>
+                  <h2 className="prefs-label">{t(`settings.tab.${category}`)} · {t("settings.group.advanced")}</h2>
+                  {extras}
+                </>}
+              </div>}
+            </fieldset>
+          </div>
+          {count > 0 && <footer className="panel prefs-foot">
+            <div role="status">
+              {invalid ? <button className="prefs-danger" type="button" onClick={() => {
+                setSearch(t(invalid)); page.current?.scrollTo(0, 0);
+              }}>{t("settings.fix", { field: t(invalid) })} ↗</button> :
+                <><strong>{t("settings.changed", { count })}</strong>
+                  {reconnect && <div className="field-hint">{t("settings.liveHint")}</div>}</>}
+            </div>
+            <button className="btn btn-quiet" type="button" disabled={saving} onClick={() => setDrafts({})}>{t("common.revert")}</button>
+            <button className="btn btn-solid" type="button" disabled={busy !== null || !!invalid} onClick={() => void save()}>
+              <Icon name={saving ? "refresh" : "check"} size={15} className={saving ? "spin" : undefined} />
+              {t(reconnect ? "settings.saveReconnect" : "common.save")}
+            </button>
+          </footer>}
+        </div>
       </div>
-    </div>
+      <div className="origin-note">
+        <span>Singport / {t("settings.title")}</span>
+        <span className="mono">API v{snapshot.version.apiVersion} · schema {snapshot.version.settingsSchema}</span>
+      </div>
+    </>
   );
 }

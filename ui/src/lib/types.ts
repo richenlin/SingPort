@@ -15,10 +15,9 @@ export type ConnectionPhase =
 
 export type TakeoverMode = "system-proxy" | "pac" | "tun" | "manual";
 export type RoutingPolicy = "rule" | "global" | "direct";
-export type CoreKind = "sing-box" | "xray" | "mihomo";
+export type CoreKind = "sing-box";
 export type Theme = "system" | "light" | "dark";
 export type Language = "system" | "zh-cn" | "en-us";
-export type CoreOverride = "auto" | "sing-box" | "xray" | "mihomo";
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type LatencyMethod = "tcp" | "http" | "through-kernel";
 
@@ -85,6 +84,16 @@ export interface CoreStatus {
   lastError?: Problem;
 }
 
+export type NodeProbeStatus = "ok" | "unavailable";
+
+/** Outcome of the post-connect node probe (mirrors `singport_ipc::NodeProbe`). */
+export interface NodeProbe {
+  status: NodeProbeStatus;
+  latencyMs?: number;
+  detail?: string;
+  at: string;
+}
+
 export interface ConnectionState {
   phase: ConnectionPhase;
   mode: TakeoverMode;
@@ -96,7 +105,7 @@ export interface ConnectionState {
   core?: CoreKind;
   inboundPort?: number;
   apiPort?: number;
-  pacUrl?: string;
+  nodeProbe?: NodeProbe;
   startedAt?: string;
   takeoverApplied: boolean;
   lan?: { address: string; socksPort: number; httpPort: number };
@@ -131,13 +140,9 @@ export interface StartupSettings {
 
 export interface InboundSettings {
   mixedPort: number;
-  dokodemoListenPort: number;
-  dokodemoAddress: string;
-  dokodemoTargetPort: number;
   allowLan: boolean;
   lanBind?: string;
   bypassLocal: boolean;
-  bypassExtra: string;
   tunEnabled: boolean;
 }
 
@@ -151,6 +156,7 @@ export interface RoutingSettings {
 }
 
 export interface SubscriptionSettings {
+  pacUrl: string;
   intervalHours: number;
   updateOnStart: boolean;
   concurrency: number;
@@ -166,8 +172,20 @@ export interface AppearanceSettings {
   reduceMotion: boolean;
 }
 
+export interface ForwardRule {
+  listenPort: number;
+  address: string;
+  targetPort: number;
+  policy: "follow" | "direct" | "proxy";
+}
+
+export interface PortForwarding {
+  enabled: boolean;
+  rules: ForwardRule[];
+}
+
 export interface AdvancedSettings {
-  coreOverride: CoreOverride;
+  portForwarding: PortForwarding;
   logLevel: LogLevel;
   tunMtu: number;
   sniffing: boolean;
@@ -221,7 +239,13 @@ export interface AppSnapshot {
   version: VersionInfo;
   connection: ConnectionState;
   tunAvailable?: boolean;
+  /** The platform implements TUN; false hides the option entirely. */
+  tunSupported?: boolean;
+  /** The app may deploy its bundled TUN helper itself. */
+  tunDeployable?: boolean;
   tunRuleRouting?: boolean;
+  /** Missing means the desktop does expose a takeable system proxy setting. */
+  systemProxyAvailable?: boolean;
   settings: SettingsView;
   activeNode?: NodeView;
   nodes: NodeView[];
@@ -267,18 +291,25 @@ export const emptyTraffic: TrafficView = {
   samples: [],
 };
 
+/**
+ * One application matcher: exactly one of `path` (full executable path) or
+ * `name` (file name only, for example `Cursor.exe`). Several matchers in one
+ * rule are combined with "or".
+ */
 export interface RuleApplication {
-  path: string;
-  sha256: string;
+  path?: string;
+  name?: string;
 }
 
-/** One custom routing rule (mirrors `v2rayr_ipc::RuleView`). */
+/** One custom routing rule (mirrors `singport_ipc::RuleView`). */
 export interface RuleView {
   id: string;
-  kind: "domain" | "domain-suffix" | "ip-cidr" | "process" | "geoip" | "geosite" | string;
+  kind: "domain" | "domain-suffix" | "ip-cidr" | "process" | "geo-ip" | "geo-site" | string;
   value: string;
   action: "proxy" | "direct" | "block" | string;
   enabled: boolean;
   position: number;
   applications?: RuleApplication[];
+  /** Why the rule cannot take effect in the current setup. */
+  inactiveReason?: string;
 }

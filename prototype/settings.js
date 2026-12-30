@@ -26,7 +26,7 @@ const settingsGroups = [
  ['sourceName','订阅名称','text','示例订阅','便于区分多个来源。'],
  ['sourceInterval','更新间隔（小时）','optionalNumber','','留空继承全局；0 表示仅手动。',[0,168]],
  ['sourceAdvanced','高级订阅兼容','check',false,'只在服务商要求特定客户端标识，或只想保留部分线路时打开。'],
- ['sourceUA','自定义 User-Agent','text','','留空使用 v2rayR 默认标识。',null,'sourceAdvanced'],
+ ['sourceUA','自定义 User-Agent','text','','留空使用 Singport 默认标识。',null,'sourceAdvanced'],
  ['include','仅保留匹配节点','text','','名称包含该关键词才保留；原型不执行筛选。',null,'sourceAdvanced'],
  ['excludePattern','排除匹配节点','text','','名称包含该关键词则排除；原型不执行筛选。',null,'sourceAdvanced']
  ]],

@@ -81,12 +81,14 @@ export function Icon({ name, size = 16, strokeWidth = 1.6, ...rest }: IconProps)
   );
 }
 
-/** The mark: a stylised "M" over a mountain, matching the rail tile. */
-export function BrandMark({ size = 20 }: { size?: number }) {
+/** The mark: the S-curved bolt of the app icon, in the rail's ink colour. */
+export function BrandMark({ size = 22 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M5 18V8l7 6 7-6v10" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="12" cy="19.4" r="1.05" fill="currentColor" />
+      <path
+        fill="currentColor"
+        d="M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66.19-.34.05-.08.07-.12C8.48 10.94 10.42 7.54 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C12.96 17.55 11 21 11 21z"
+      />
     </svg>
   );
 }

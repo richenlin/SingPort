@@ -4,13 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <title>v2rayR</title>
+    <title>Singport</title>
     <script>
       // The window is recreated each time it leaves the tray; pick the theme
       // before first paint so a dark UI does not flash light while React boots.
       (function () {
         var theme = null;
-        try { theme = localStorage.getItem("v2rayr.theme"); } catch (_) {}
+        try { theme = localStorage.getItem("singport.theme"); } catch (_) {}
         if (theme !== "light" && theme !== "dark") {
           theme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
         }
@@ -18,8 +18,13 @@
         document.documentElement.style.colorScheme = theme;
       })();
       function showBootError(text) {
-        document.title = "ERR " + text;
+        // Once mounted, React owns the page. Do not replace it with a stack trace.
         var root = document.getElementById("root");
+        if (root && root.querySelector("main")) {
+          window.dispatchEvent(new Event("singport:runtime-error"));
+          return;
+        }
+        document.title = "ERR " + text;
         if (!root) return;
         root.textContent = "";
         var pre = document.createElement("pre");

@@ -6,7 +6,6 @@ const pageKey: Record<string, string> = {
   connection: "nav.connection",
   nodes: "nav.nodes",
   subscriptions: "nav.subscriptions",
-  speedtest: "nav.speedtest",
   settings: "nav.settings",
 };
 
@@ -24,7 +23,7 @@ export function TopBar() {
         <span className="crumb-sep">/</span>
         <strong>{t(pageKey[page])}</strong>
       </div>
-      <div className="chip" data-tone={isPreview ? "warn" : tone} title={isPreview ? t("chip.previewHint") : undefined}>
+      <div className="chip" data-tone={isPreview ? "warn" : tone} title={isPreview ? t("chip.previewHint") : warnings?.map((item) => item.detail ?? t(item.key)).join("\n")}>
         <span className="dot" />
         {isPreview ? t("chip.preview") : t("chip.live")}
         {!isPreview && (warnings?.length ?? 0) ? ` · ${(warnings?.length ?? 0)}` : ""}

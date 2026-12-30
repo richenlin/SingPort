@@ -1,16 +1,17 @@
 import { useId, type ReactNode } from "react";
 import { Icon } from "./Icon";
-import { useT } from "../store";
 
 export function Toggle({
   checked,
   onChange,
   label,
+  title,
   disabled,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
+  title?: string;
   disabled?: boolean;
 }) {
   return (
@@ -19,6 +20,7 @@ export function Toggle({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      title={title}
       className="switch"
       disabled={disabled}
       onClick={() => onChange(!checked)}
@@ -116,31 +118,5 @@ export function Select<T extends string>({
         </option>
       ))}
     </select>
-  );
-}
-
-export function ConfirmButton({
-  onConfirm,
-  children,
-  className = "btn btn-outline btn-sm",
-  title,
-}: {
-  onConfirm: () => void;
-  children: ReactNode;
-  className?: string;
-  title?: string;
-}) {
-  const t = useT();
-  return (
-    <button
-      type="button"
-      className={className}
-      title={title}
-      onClick={() => {
-        if (window.confirm(t("common.confirm") + "?")) onConfirm();
-      }}
-    >
-      {children}
-    </button>
   );
 }

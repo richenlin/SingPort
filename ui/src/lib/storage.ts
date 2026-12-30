@@ -12,7 +12,7 @@ function backing(): Storage | null {
     const storage = globalThis.localStorage;
     if (!storage) return null;
     // Probe: a disabled store throws on write, not on access.
-    const probe = "__v2rayr_probe__";
+    const probe = "__singport_probe__";
     storage.setItem(probe, "1");
     storage.removeItem(probe);
     return storage;
