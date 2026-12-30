@@ -20,12 +20,12 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/richenlin/v2rayR"
-authors = ["v2rayR contributors"]
+repository = "https://github.com/richenlin/SingPort"
+authors = ["Singport contributors"]
 
 [workspace.dependencies]
 anyhow = "1"

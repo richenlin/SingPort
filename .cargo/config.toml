@@ -1,0 +1,5 @@
+# One build tree for the whole repository. The desktop shell is its own Cargo
+# workspace only so `cargo test` stays fast; it still compiles into the root
+# target/ directory, whichever directory cargo runs from.
+[build]
+target-dir = "target"

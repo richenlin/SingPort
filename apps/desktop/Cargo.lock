@@ -3245,6 +3245,142 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "singport-app"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "singport-config",
+ "singport-domain",
+ "singport-engine",
+ "singport-ipc",
+ "singport-platform",
+ "singport-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "singport-config"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "singport-domain",
+ "thiserror 2.0.21",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "singport-desktop"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "singport-app",
+ "singport-domain",
+ "singport-ipc",
+ "singport-platform",
+ "singport-store",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-updater",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "singport-domain"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "singport-engine"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "singport-domain",
+ "singport-platform",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "singport-ipc"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "singport-domain",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "singport-platform"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "singport-domain",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "singport-store"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "singport-domain",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4327,142 +4463,6 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "v2rayr-app"
-version = "0.1.1"
-dependencies = [
- "chrono",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "v2rayr-config",
- "v2rayr-domain",
- "v2rayr-engine",
- "v2rayr-ipc",
- "v2rayr-platform",
- "v2rayr-store",
-]
-
-[[package]]
-name = "v2rayr-config"
-version = "0.1.1"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "v2rayr-domain",
-]
-
-[[package]]
-name = "v2rayr-desktop"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-updater",
- "tokio",
- "tracing",
- "uuid",
- "v2rayr-app",
- "v2rayr-domain",
- "v2rayr-ipc",
- "v2rayr-platform",
- "v2rayr-store",
-]
-
-[[package]]
-name = "v2rayr-domain"
-version = "0.1.1"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "v2rayr-engine"
-version = "0.1.1"
-dependencies = [
- "chrono",
- "hex",
- "libc",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "v2rayr-domain",
- "v2rayr-platform",
-]
-
-[[package]]
-name = "v2rayr-ipc"
-version = "0.1.1"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
- "v2rayr-domain",
-]
-
-[[package]]
-name = "v2rayr-platform"
-version = "0.1.1"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "v2rayr-domain",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "v2rayr-store"
-version = "0.1.1"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
- "v2rayr-domain",
 ]
 
 [[package]]
