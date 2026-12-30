@@ -1,10 +1,10 @@
-//! `v2rayr`: the headless front end.
+//! `singport`: the headless front end.
 //!
 //! It exists for three reasons: CI needs to exercise the whole stack without a
 //! GUI, power users want a scriptable client, and the desktop app shares the same
 //! `app` crate — so a bug reproduced here is a bug reproduced there.
 //!
-//! `v2rayr run` defaults to manual mode (no OS takeover): killing a CLI process
+//! `singport run` defaults to manual mode (no OS takeover): killing a CLI process
 //! must never leave the machine pointing at a dead proxy port. System-proxy
 //! takeover belongs to the desktop app, which has a tray and a quit path.
 
@@ -13,24 +13,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use tokio::time::{Duration, sleep};
-use uuid::Uuid;
-use v2rayr_app::{App, AppOptions, ConnectionRequest, ImportRequest, Settings};
-use v2rayr_app::{backup::PortableBackup, text};
-use v2rayr_domain::CoreKind;
-use v2rayr_ipc::{
+use singport_app::{App, AppOptions, ConnectionRequest, ImportRequest, Settings};
+use singport_app::{backup::PortableBackup, text};
+use singport_domain::CoreKind;
+use singport_ipc::{
     ConnectionPhase, LatencyMethod, Problem, RoutingPolicy, SettingsGroupId, SettingsPatch,
     TakeoverMode,
 };
-use v2rayr_platform::{AppPaths, InstanceOutcome, acquire_single_instance};
+use singport_platform::{AppPaths, InstanceOutcome, acquire_single_instance};
+use tokio::time::{Duration, sleep};
+use uuid::Uuid;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser, Debug)]
-#[command(name = "v2rayr", version, about = "v2rayR command line client")]
+#[command(name = "singport", version, about = "Singport command line client")]
 struct Cli {
     /// Data directory (defaults to the platform location).
-    #[arg(long, global = true, env = "V2RAYR_HOME")]
+    #[arg(long, global = true, env = "SINGPORT_HOME")]
     home: Option<PathBuf>,
     /// Machine readable output for every command.
     #[arg(long, global = true)]
@@ -64,6 +64,9 @@ enum Command {
         /// Defaults to global for TUN and rule for other modes.
         #[arg(long)]
         policy: Option<String>,
+        /// Run TUN as global when its rule preflight fails, instead of failing.
+        #[arg(long)]
+        allow_tun_global_fallback: bool,
     },
     /// Tear the session down.
     Disconnect,
@@ -75,6 +78,9 @@ enum Command {
         /// Defaults to global for TUN and rule for other modes.
         #[arg(long)]
         policy: Option<String>,
+        /// Run TUN as global when its rule preflight fails, instead of failing.
+        #[arg(long)]
+        allow_tun_global_fallback: bool,
     },
     /// Measure TCP latency to one node, or to every node.
     Test { node: Option<String> },
@@ -84,7 +90,7 @@ enum Command {
     Cores,
     /// Download a kernel release into `data/cores` (verifies SHA-256 when given).
     Install {
-        /// sing-box | xray | mihomo
+        /// sing-box
         kind: String,
         #[arg(long)]
         url: Option<String>,
@@ -96,7 +102,7 @@ enum Command {
         #[arg(default_value_t = 50)]
         limit: usize,
     },
-    /// Refresh the domain rules used by PAC mode.
+    /// Refresh the PAC domain list used by rule routing.
     PacUpdate,
     /// Export or restore portable preferences and routing rules.
     Backup {
@@ -155,7 +161,7 @@ enum SubCommand {
 }
 
 fn main() -> anyhow::Result<()> {
-    v2rayr_app::dispatch_core_guardian();
+    singport_app::dispatch_core_guardian();
     tokio::runtime::Runtime::new()?.block_on(cli_main())
 }
 
@@ -165,29 +171,63 @@ async fn cli_main() -> anyhow::Result<()> {
         Some(root) => AppPaths::new(root.clone()),
         None => AppPaths::discover().context("resolving the data directory")?,
     };
-    let _instance = match acquire_single_instance(&paths.runtime_dir().join("v2rayr.lock"))? {
+    let _instance = match acquire_single_instance(&paths.runtime_dir().join("singport.lock"))? {
         InstanceOutcome::Primary(guard) => guard,
         InstanceOutcome::AlreadyRunning(_) => {
             bail!("该数据目录正在使用；请退出桌面应用或使用 --home 指定隔离目录")
         }
     };
-    let app = App::open(paths.clone(), AppOptions::new(env!("CARGO_PKG_VERSION")))
-        .map_err(problem_to_anyhow)?;
+    let mut options = AppOptions::new(env!("CARGO_PKG_VERSION")).with_core_guardian();
+    // A portable release keeps the kernel sidecar next to the executable; the
+    // desktop shell does the same, so the CLI finds it there too.
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(dir) = executable.parent()
+    {
+        options = options.with_bundled_cores(dir.to_path_buf());
+    }
+    let app = App::open(paths.clone(), options).map_err(problem_to_anyhow)?;
 
     match cli.command {
         Command::Status => status(&app, cli.json),
         Command::Nodes => nodes(&app, cli.json),
         Command::Import { source } => import(&app, &source, cli.json),
         Command::Sub { action } => subscriptions(&app, action, cli.json).await,
-        Command::Connect { node, mode, policy } => {
-            connect(&app, &node, &mode, policy.as_deref(), cli.json).await
+        Command::Connect {
+            node,
+            mode,
+            policy,
+            allow_tun_global_fallback,
+        } => {
+            connect(
+                &app,
+                &node,
+                &mode,
+                policy.as_deref(),
+                allow_tun_global_fallback,
+                cli.json,
+            )
+            .await
         }
         Command::Disconnect => {
             app.disconnect().await.map_err(problem_to_anyhow)?;
             println!("已断开");
             Ok(())
         }
-        Command::Run { node, mode, policy } => run(&app, &node, &mode, policy.as_deref()).await,
+        Command::Run {
+            node,
+            mode,
+            policy,
+            allow_tun_global_fallback,
+        } => {
+            run(
+                &app,
+                &node,
+                &mode,
+                policy.as_deref(),
+                allow_tun_global_fallback,
+            )
+            .await
+        }
         Command::Test { node } => test(&app, node.as_deref()).await,
         Command::Export { node } => {
             let link = app
@@ -198,9 +238,8 @@ async fn cli_main() -> anyhow::Result<()> {
         }
         Command::Cores => cores(&app).await,
         Command::Install { kind, url, sha256 } => {
-            let kind = CoreKind::parse(&kind).ok_or_else(|| {
-                anyhow::anyhow!("未知内核：{kind}（可选 sing-box / xray / mihomo）")
-            })?;
+            let kind = CoreKind::parse(&kind)
+                .ok_or_else(|| anyhow::anyhow!("未知内核：{kind}（仅支持 sing-box）"))?;
             let status = app
                 .install_core(kind, url, sha256)
                 .await
@@ -262,6 +301,12 @@ fn status(app: &App, json: bool) -> anyhow::Result<()> {
     if let Some(port) = connection.inbound_port {
         println!("入站端口  {port}");
     }
+    if let Some(probe) = &connection.node_probe {
+        println!("节点探测  {}", probe_label(probe));
+    }
+    for warning in &connection.routing_warnings {
+        println!("注意      {warning}");
+    }
     println!(
         "流量      下载 {}  上传 {}  累计 下载 {} 上传 {}",
         text::rate(snapshot.traffic.down_bps),
@@ -295,7 +340,7 @@ fn nodes(app: &App, json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     if nodes.is_empty() {
-        println!("还没有节点。用 `v2rayr import <链接>` 或 `v2rayr sub add <url>` 添加。");
+        println!("还没有节点。用 `singport import <链接>` 或 `singport sub add <url>` 添加。");
         return Ok(());
     }
     for node in nodes {
@@ -421,6 +466,7 @@ async fn connect(
     node: &str,
     mode: &str,
     policy: Option<&str>,
+    allow_tun_global_fallback: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let mode = parse_mode(mode)?;
@@ -428,6 +474,7 @@ async fn connect(
         profile_id: resolve_node(app, node)?,
         mode,
         policy: connection_policy(mode, policy)?,
+        allow_tun_global_fallback,
     };
     match app.connect(request).await {
         Ok(snapshot) => {
@@ -501,23 +548,35 @@ async fn test(app: &App, node: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run(app: &App, node: &str, mode: &str, policy: Option<&str>) -> anyhow::Result<()> {
+async fn run(
+    app: &App,
+    node: &str,
+    mode: &str,
+    policy: Option<&str>,
+    allow_tun_global_fallback: bool,
+) -> anyhow::Result<()> {
     install_interrupt_handler();
     let mode = parse_mode(mode)?;
     let request = ConnectionRequest {
         profile_id: resolve_node(app, node)?,
         mode,
         policy: connection_policy(mode, policy)?,
+        allow_tun_global_fallback,
     };
     app.connect(request).await.map_err(problem_to_anyhow)?;
+    let connected = app.snapshot()?;
     println!(
         "{}，按 Ctrl-C 停止。",
-        if app.snapshot()?.connection.takeover_applied {
+        if connected.connection.takeover_applied {
             "已连接"
         } else {
             "仅本地可用"
         }
     );
+    for warning in &connected.connection.routing_warnings {
+        println!("注意      {warning}");
+    }
+    let mut reported_probe = None;
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
             break;
@@ -531,7 +590,15 @@ async fn run(app: &App, node: &str, mode: &str, policy: Option<&str>) -> anyhow:
                 text::size(traffic.total_up_bytes)
             );
         }
-        if let Some(problem) = app.snapshot()?.connection.error {
+        let snapshot = app.snapshot()?;
+        // Rule and Direct owe a node probe; say once whether the node answered.
+        if let Some(probe) = snapshot.connection.node_probe
+            && Some(&probe) != reported_probe.as_ref()
+        {
+            reported_probe = Some(probe.clone());
+            println!("节点探测  {}", probe_label(&probe));
+        }
+        if let Some(problem) = snapshot.connection.error {
             return Err(problem_to_anyhow(problem));
         }
         sleep(Duration::from_secs(1)).await;
@@ -589,12 +656,26 @@ fn parse_uuid(raw: &str) -> anyhow::Result<Uuid> {
     Uuid::parse_str(raw).with_context(|| format!("{raw} 不是有效 id"))
 }
 
+/// One line for a post-connect node probe.
+fn probe_label(probe: &singport_ipc::NodeProbe) -> String {
+    match (probe.status, probe.latency_ms) {
+        (singport_ipc::NodeProbeStatus::Ok, Some(ms)) => format!("可用，{ms} ms"),
+        _ => format!(
+            "不可用：{}",
+            probe
+                .detail
+                .clone()
+                .unwrap_or_else(|| "未知原因".to_owned())
+        ),
+    }
+}
+
 fn parse_mode(raw: &str) -> anyhow::Result<TakeoverMode> {
     Ok(match raw {
         "manual" => TakeoverMode::Manual,
-        "system-proxy" | "system" => TakeoverMode::SystemProxy,
+        "system-proxy" | "system" | "pac" => TakeoverMode::SystemProxy,
         "tun" => TakeoverMode::Tun,
-        other => bail!("未知接入方式 {other}（manual / system-proxy / tun）"),
+        other => bail!("未知接入方式 {other}（manual / system-proxy / pac / tun）"),
     })
 }
 
@@ -641,8 +722,8 @@ async fn backup(app: &App, action: BackupCommand) -> anyhow::Result<()> {
         username
             .as_ref()
             .map(|_| {
-                std::env::var("V2RAYR_WEBDAV_PASSWORD")
-                    .context("指定用户名时请通过 V2RAYR_WEBDAV_PASSWORD 提供密码")
+                std::env::var("SINGPORT_WEBDAV_PASSWORD")
+                    .context("指定用户名时请通过 SINGPORT_WEBDAV_PASSWORD 提供密码")
             })
             .transpose()
     };

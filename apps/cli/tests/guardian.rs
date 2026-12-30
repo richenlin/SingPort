@@ -7,11 +7,11 @@ use std::{
 #[test]
 #[ignore = "subprocess fixture; invoked explicitly by the parent-death test"]
 fn guardian_parent() {
-    let Some(dir) = std::env::var_os("V2RAYR_GUARDIAN_TEST") else {
+    let Some(dir) = std::env::var_os("SINGPORT_GUARDIAN_TEST") else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let mut guardian = Command::new(env!("CARGO_BIN_EXE_v2rayr"))
+    let mut guardian = Command::new(env!("CARGO_BIN_EXE_singport"))
         .arg("--internal-core-guardian")
         .arg(dir.join("journal"))
         .args(["/bin/sh", "-c"])
@@ -42,7 +42,7 @@ fn killing_parent_reaps_core_and_retains_unreadable_journal() {
     std::fs::write(dir.path().join("journal"), "invalid journal").unwrap();
     let mut parent = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "guardian_parent", "--ignored", "--nocapture"])
-        .env("V2RAYR_GUARDIAN_TEST", dir.path())
+        .env("SINGPORT_GUARDIAN_TEST", dir.path())
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
@@ -64,7 +64,7 @@ fn killing_parent_reaps_core_and_retains_unreadable_journal() {
 #[test]
 fn closing_lease_stops_core_without_a_recovery_journal() {
     let dir = tempfile::tempdir().unwrap();
-    let mut guardian = Command::new(env!("CARGO_BIN_EXE_v2rayr"))
+    let mut guardian = Command::new(env!("CARGO_BIN_EXE_singport"))
         .arg("--internal-core-guardian")
         .arg(dir.path().join("journal"))
         .args(["/bin/sh", "-c"])
@@ -88,7 +88,7 @@ fn closing_lease_stops_core_without_a_recovery_journal() {
 #[test]
 fn guardian_ignores_hup_and_int_and_cleans_up_on_term() {
     let dir = tempfile::tempdir().unwrap();
-    let mut guardian = Command::new(env!("CARGO_BIN_EXE_v2rayr"))
+    let mut guardian = Command::new(env!("CARGO_BIN_EXE_singport"))
         .arg("--internal-core-guardian")
         .arg(dir.path().join("journal"))
         .args(["/bin/sh", "-c"])

@@ -25,7 +25,8 @@ pub enum ConnectionPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TakeoverMode {
-    /// OS proxy: PAC in Rule mode, fixed proxy for Global/Direct.
+    /// Every system proxy slot points at the local inbound; the kernel does the
+    /// routing.
     SystemProxy,
     /// Legacy wire value, normalized to SystemProxy by the application.
     Pac,
@@ -41,6 +42,29 @@ pub enum RoutingPolicy {
     Rule,
     Global,
     Direct,
+}
+
+/// Outcome of the non-blocking node probe that follows a Rule or Direct
+/// connection. It never changes the connection phase; Global verifies the node
+/// before the session is reported connected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeProbe {
+    /// `ok` | `unavailable`.
+    pub status: NodeProbeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// Why the node could not be reached, already free of credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NodeProbeStatus {
+    Ok,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,15 +91,16 @@ pub struct ConnectionState {
     pub profile_remark: Option<String>,
     /// Kernel actually running, resolved from the capability matrix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub core: Option<v2rayr_domain::CoreKind>,
-    /// Real inbound port (may differ from the configured one when the kernel
-    /// shifts it, e.g. TUN's clash_api port).
+    pub core: Option<singport_domain::CoreKind>,
+    /// Real inbound port; differs from the configured one when the setting is
+    /// "automatic" and the default is taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_port: Option<u16>,
+    /// Set once the post-connect node probe has an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pac_url: Option<String>,
+    pub node_probe: Option<NodeProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     /// Set when the system proxy / TUN was applied. A failed takeover with a
@@ -102,7 +127,7 @@ impl Default for ConnectionState {
             core: None,
             inbound_port: None,
             api_port: None,
-            pac_url: None,
+            node_probe: None,
             started_at: None,
             takeover_applied: false,
             lan: None,
@@ -166,8 +191,19 @@ pub struct AppSnapshot {
     pub connection: ConnectionState,
     #[serde(default)]
     pub tun_available: bool,
+    /// The platform implements TUN at all; when false the option is omitted,
+    /// when true but `tun_available` is false it is shown disabled with a hint.
+    #[serde(default)]
+    pub tun_supported: bool,
+    /// The app can deploy a bundled TUN helper itself (Windows portable).
+    #[serde(default)]
+    pub tun_deployable: bool,
     #[serde(default)]
     pub tun_rule_routing: bool,
+    /// False on desktops without a system proxy setting the app can take over;
+    /// the UI then hides that mode instead of claiming a takeover.
+    #[serde(default)]
+    pub system_proxy_available: bool,
     pub settings: SettingsView,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_node: Option<NodeView>,

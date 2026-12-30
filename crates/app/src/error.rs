@@ -1,11 +1,11 @@
 //! Mapping typed errors onto the one shape the UI understands.
 
-use v2rayr_config::ConfigError;
-use v2rayr_domain::{DomainError, ErrorCode};
-use v2rayr_engine::EngineError;
-use v2rayr_ipc::Problem;
-use v2rayr_platform::PlatformError;
-use v2rayr_store::StoreError;
+use singport_config::ConfigError;
+use singport_domain::{DomainError, ErrorCode};
+use singport_engine::EngineError;
+use singport_ipc::Problem;
+use singport_platform::PlatformError;
+use singport_store::StoreError;
 
 pub fn from_domain(error: DomainError) -> Problem {
     Problem::from(error)
@@ -18,7 +18,7 @@ pub fn from_store(error: StoreError) -> Problem {
             Problem::new(ErrorCode::NotFound.as_str(), false).with_detail(id)
         }
         StoreError::SchemaTooNew { found, supported } => Problem::storage(format!(
-            "数据库版本 {found} 高于本版本支持的 {supported}，请升级 v2rayR"
+            "数据库版本 {found} 高于本版本支持的 {supported}，请升级 Singport"
         )),
         other => Problem::storage(other.to_string()),
     }
@@ -34,8 +34,23 @@ pub fn from_config(error: ConfigError) -> Problem {
             })
         }
         ConfigError::Unsupported { core, reason } => {
-            Problem::new(ErrorCode::UnsupportedProtocol.as_str(), false)
-                .with_detail(format!("{core}: {reason}"))
+            // Transports only the removed Xray kernel had, and the VLESS
+            // Encryption backstop: say why instead of surfacing the raw reason.
+            let detail = if let Some(kind) = reason
+                .strip_prefix("sing-box has no ")
+                .and_then(|rest| rest.strip_suffix(" transport"))
+            {
+                format!(
+                    "该节点使用 {kind} 传输，此前仅 Xray 内核支持；本应用现已仅使用 sing-box 内核，无法运行该节点。请切换其它节点或更换协议。"
+                )
+            } else if reason.contains("Xray") {
+                format!(
+                    "{reason}；本应用现已仅使用 sing-box 内核，无法运行该节点。请切换其它节点或更换协议。"
+                )
+            } else {
+                format!("{core}: {reason}")
+            };
+            Problem::new(ErrorCode::UnsupportedProtocol.as_str(), false).with_detail(detail)
         }
         ConfigError::InvalidPlan(reason) => {
             Problem::new(ErrorCode::InvalidValue.as_str(), false).with_detail(reason)
@@ -65,4 +80,37 @@ pub fn from_platform(error: PlatformError) -> Problem {
 
 pub fn internal(context: impl std::fmt::Display) -> Problem {
     Problem::internal(context.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xhttp_and_mkcp_get_removal_guidance() {
+        for kind in ["xhttp", "mkcp"] {
+            let problem = from_config(ConfigError::Unsupported {
+                core: "sing-box",
+                reason: format!("sing-box has no {kind} transport"),
+            });
+            assert_eq!(problem.code, "unsupported_protocol");
+            let detail = problem.detail.unwrap();
+            assert!(detail.contains(kind), "{detail}");
+            assert!(detail.contains("Xray"), "{detail}");
+            assert!(detail.contains("sing-box"), "{detail}");
+            assert!(detail.contains("更换协议"), "{detail}");
+        }
+    }
+
+    #[test]
+    fn encryption_backstop_names_xray_and_the_alternative() {
+        let problem = from_config(ConfigError::Unsupported {
+            core: "sing-box",
+            reason: "VLESS Encryption 只有已移除的 Xray 内核支持".to_owned(),
+        });
+        let detail = problem.detail.unwrap();
+        assert!(detail.contains("VLESS Encryption"), "{detail}");
+        assert!(detail.contains("sing-box"), "{detail}");
+        assert!(detail.contains("更换协议"), "{detail}");
+    }
 }

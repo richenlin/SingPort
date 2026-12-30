@@ -20,12 +20,12 @@ mod views;
 pub use error::Problem;
 pub use events::{EventName, LogEntry, LogLevel, TrafficPoint, TrafficTick};
 pub use settings::{
-    AdvancedSettings, AppearanceSettings, CoreOverride, InboundSettings, RoutingSettings,
-    SettingsGroupId, SettingsPatch, SettingsView, StartupSettings, SubscriptionSettings,
+    AdvancedSettings, AppearanceSettings, InboundSettings, RoutingSettings, SettingsGroupId,
+    SettingsPatch, SettingsView, StartupSettings, SubscriptionSettings,
 };
 pub use snapshot::{
-    AppSnapshot, ConnectionPhase, ConnectionState, LanEndpoint, RoutingPolicy, TakeoverMode,
-    TrafficView,
+    AppSnapshot, ConnectionPhase, ConnectionState, LanEndpoint, NodeProbe, NodeProbeStatus,
+    RoutingPolicy, TakeoverMode, TrafficView,
 };
 pub use views::{
     CoreStatus, ImportFailure, ImportReport, LatencyMethod, LatencyResult, LatencyView, NodeView,
@@ -33,8 +33,10 @@ pub use views::{
 };
 
 /// Bumped whenever a field is removed or its meaning changes. Additive changes
-/// do not bump it; the UI must tolerate unknown fields.
-pub const API_VERSION: u32 = 1;
+/// do not bump it; the UI must tolerate unknown fields. 2 -> 3 removed
+/// `advanced.coreOverride` together with the Xray kernel (schema 4).
+/// 3 -> 4 replaces the single inbound forward with advanced.portForwarding.
+pub const API_VERSION: u32 = 4;
 
 /// Canonical command names. Keeping them in one place makes it impossible for
 /// the shell and the UI to disagree about a string.

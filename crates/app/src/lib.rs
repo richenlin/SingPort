@@ -7,6 +7,7 @@
 //! promise stays honest.
 
 pub mod backup;
+mod diagnostics;
 pub mod error;
 pub mod importer;
 pub mod latency;
@@ -20,30 +21,31 @@ pub mod settings;
 pub mod subscriptions;
 pub mod text;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use uuid::Uuid;
-use v2rayr_config::{RuleKind as ConfigRuleKind, choose_core};
-use v2rayr_domain::{CoreKind, Profile};
-use v2rayr_ipc::{
-    API_VERSION, AppSnapshot, CoreStatus, EventName, LogEntry, NodeView, Problem, QuotaView,
-    SettingsPatch, SettingsView, SubscriptionView, TrafficView, VersionInfo,
+use singport_config::{RuleKind as ConfigRuleKind, choose_core};
+use singport_domain::{CoreKind, Profile};
+use singport_ipc::{
+    API_VERSION, AppSnapshot, ConnectionPhase, CoreStatus, EventName, LogEntry, NodeProbe,
+    NodeProbeStatus, NodeView, Problem, QuotaView, SettingsPatch, SettingsView, SubscriptionView,
+    TrafficView, VersionInfo,
 };
-use v2rayr_platform::{AppPaths, SystemProxy};
-use v2rayr_store::{
+use singport_platform::{AppPaths, SystemProxy};
+use singport_store::{
     Database, LatencySample, Sealer, StoredProfile, StoredSubscription, open_sealer,
 };
+use uuid::Uuid;
 
 use crate::logging::LogBus;
-use crate::session::SessionRuntime;
+use crate::session::{NODE_PROBE_TIMEOUT, SessionRuntime};
 
 /// Process entry for the detached core guardian. Returns immediately unless
 /// this process was started with `--internal-core-guardian`.
 pub fn dispatch_core_guardian() {
-    v2rayr_engine::guardian::dispatch();
+    singport_engine::guardian::dispatch();
 }
 
 use crate::settings::{CURRENT_SCHEMA, LoadedSettings, write_atomic};
@@ -116,9 +118,12 @@ pub struct AppOptions {
     pub version: String,
     pub events: Arc<dyn EventSink>,
     pub proxy: Arc<dyn SystemProxy>,
-    pub cores: Option<v2rayr_engine::CoreBinaries>,
-    bundled_cores: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    pub cores: Option<singport_engine::CoreBinaries>,
+    /// Directory holding the signed sidecar binaries bundled with desktop
+    /// builds; they win over anything in the data directory.
+    bundled_cores: Option<std::path::PathBuf>,
     probe_url: String,
+    core_guardian: bool,
 }
 
 impl AppOptions {
@@ -126,11 +131,22 @@ impl AppOptions {
         Self {
             version: version.into(),
             events: Arc::new(NullEvents),
-            proxy: v2rayr_platform::proxy::system_proxy(),
+            proxy: singport_platform::proxy::system_proxy(),
             cores: None,
             bundled_cores: None,
             probe_url: "https://www.gstatic.com/generate_204".to_owned(),
+            core_guardian: false,
         }
+    }
+
+    /// Run the kernel under this executable's core guardian. When the process
+    /// dies, the guardian stops the kernel and restores a pending system-proxy
+    /// takeover from its journal, instead of leaving a port nothing manages.
+    /// Only front ends that call [`dispatch_core_guardian`] before anything
+    /// else may opt in; tests run without one.
+    pub fn with_core_guardian(mut self) -> Self {
+        self.core_guardian = true;
+        self
     }
 
     pub fn with_probe_url(mut self, url: impl Into<String>) -> Self {
@@ -148,17 +164,13 @@ impl AppOptions {
         self
     }
 
-    pub fn with_cores(mut self, cores: v2rayr_engine::CoreBinaries) -> Self {
+    pub fn with_cores(mut self, cores: singport_engine::CoreBinaries) -> Self {
         self.cores = Some(cores);
         self
     }
 
-    pub fn with_bundled_cores(
-        mut self,
-        binaries: std::path::PathBuf,
-        xray_assets: std::path::PathBuf,
-    ) -> Self {
-        self.bundled_cores = Some((binaries, xray_assets));
+    pub fn with_bundled_cores(mut self, binaries: std::path::PathBuf) -> Self {
+        self.bundled_cores = Some(binaries);
         self
     }
 }
@@ -169,17 +181,19 @@ pub struct App {
     sealer: Box<dyn Sealer>,
     settings: RwLock<Settings>,
     settings_revision: AtomicU64,
+    pac_startup_pending: AtomicBool,
     pub(crate) session: Mutex<SessionRuntime>,
     pub(crate) op_lock: tokio::sync::Mutex<()>,
     subscription_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) events: Arc<dyn EventSink>,
     pub(crate) logs: Arc<LogBus>,
     pub(crate) proxy: Arc<dyn SystemProxy>,
-    pub(crate) cores: RwLock<v2rayr_engine::CoreBinaries>,
-    pub(crate) bundled_cores: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    pub(crate) cores: RwLock<singport_engine::CoreBinaries>,
+    pub(crate) bundled_cores: Option<std::path::PathBuf>,
     warnings: Mutex<Vec<String>>,
     version: String,
     probe_url: String,
+    core_guardian: bool,
 }
 
 impl App {
@@ -187,14 +201,16 @@ impl App {
         paths.ensure().map_err(error::from_platform)?;
         let db = Database::open(paths.database()).map_err(error::from_store)?;
         let sealer = open_sealer(&paths.secrets_dir()).map_err(error::from_store)?;
-        let LoadedSettings { settings, warnings } = Settings::load(&paths.settings());
+        let LoadedSettings {
+            settings,
+            warnings,
+            migrated,
+            legacy_bypass,
+        } = Settings::load(&paths.settings());
         let cores = options.cores.unwrap_or_else(|| {
-            v2rayr_engine::CoreBinaries::discover_with_bundle(
+            singport_engine::CoreBinaries::discover_with_bundle(
                 &paths,
-                options
-                    .bundled_cores
-                    .as_ref()
-                    .map(|(binaries, _)| binaries.as_path()),
+                options.bundled_cores.as_deref(),
             )
         });
         let logs = LogBus::new();
@@ -205,6 +221,7 @@ impl App {
             paths: paths.clone(),
             db: Mutex::new(db),
             sealer,
+            pac_startup_pending: AtomicBool::new(settings.subscription.update_on_start),
             settings: RwLock::new(settings),
             settings_revision: AtomicU64::new(1),
             session: Mutex::new(SessionRuntime::new()),
@@ -218,10 +235,49 @@ impl App {
             warnings: Mutex::new(warnings),
             version: options.version,
             probe_url: options.probe_url,
+            core_guardian: options.core_guardian,
         });
-        app.set_idle_policy(app.settings().policy());
+        app.repair_renamed_fingerprints();
         app.recover_takeover();
+        if app.migrate_bypass(&legacy_bypass)? && migrated {
+            // Rewrite in the current schema so retired keys do not linger.
+            if let Err(error) = app.settings().save(&paths.settings()) {
+                app.warn(format!("迁移后的设置未能写回，下次启动将重试：{error}"));
+            }
+        }
+        app.restore_selection();
         Ok(app)
+    }
+
+    /// Nodes imported while 0.2.0 briefly used the renamed default salt carry
+    /// the wrong fingerprint. Put them back on the canonical one so dedupe
+    /// recognises them again.
+    fn repair_renamed_fingerprints(&self) {
+        const TRANSIENT_SALT: &[u8] = b"singport-default-salt";
+        let db = self.db.lock().expect("db");
+        let Ok(profiles) = db.list_profiles(self.sealer.as_ref(), None) else {
+            return;
+        };
+        for stored in profiles {
+            let canonical = singport_domain::fingerprint::fingerprint(
+                &stored.profile,
+                singport_domain::fingerprint::DEFAULT_SALT,
+            );
+            if stored.fingerprint != canonical
+                && stored.fingerprint
+                    == singport_domain::fingerprint::fingerprint(&stored.profile, TRANSIENT_SALT)
+            {
+                let _ = db.set_fingerprint(stored.id, &canonical);
+            }
+        }
+    }
+
+    /// Re-assert the login-start registration for the executable that is
+    /// running now. The desktop shell calls this at startup: a portable build
+    /// or a moved folder repairs its own entry instead of leaving a stale path
+    /// (or no entry at all) behind the remembered preference.
+    pub fn sync_autostart(&self) -> Result<(), Problem> {
+        apply_autostart(&self.settings())
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -248,13 +304,14 @@ impl App {
     pub fn settings_patch(&self, patch: &SettingsPatch) -> Result<AppSnapshot, Problem> {
         let mut next = self.settings();
         next.apply(patch)?;
-        if patch.group == v2rayr_ipc::SettingsGroupId::Startup {
+        if patch.group == singport_ipc::SettingsGroupId::Startup {
             apply_autostart(&next)?;
         }
         next.save(&self.paths.settings())
             .map_err(|error| error::internal(format!("无法保存设置: {error}")))?;
         *self.settings.write().expect("settings") = next;
         self.settings_revision.fetch_add(1, Ordering::Relaxed);
+        self.set_idle_policy(self.settings().policy());
         self.logs.info("settings", "设置已保存");
         self.emit_session();
         self.snapshot()
@@ -269,9 +326,7 @@ impl App {
         let _guard = self.op_lock.lock().await;
         let previous = self.settings();
         let mut next = previous.clone();
-        for patch in patches {
-            next.apply(patch)?;
-        }
+        next.apply_all(patches)?;
         self.apply_settings_locked(previous, next).await
     }
 
@@ -283,11 +338,23 @@ impl App {
         if next == previous {
             return self.snapshot();
         }
-        let request = self.active_request().filter(|_| {
+        let previous_request = self.active_request().filter(|_| {
             next.inbound != previous.inbound
                 || next.routing != previous.routing
                 || next.advanced != previous.advanced
         });
+        let policy = next.policy();
+        let policy_changed = previous.policy() != policy;
+        let replacement = if let Some(previous_request) = previous_request {
+            let mut request = previous_request.clone();
+            if policy_changed && request.mode != singport_ipc::TakeoverMode::Tun {
+                request.policy = policy;
+            }
+            let prepared = self.prepare_session(&request, &next).await?;
+            Some((previous_request, request, prepared))
+        } else {
+            None
+        };
         let autostart_changed = next.startup.launch_at_login != previous.startup.launch_at_login;
         if autostart_changed {
             apply_autostart(&next)?;
@@ -298,22 +365,23 @@ impl App {
             }
             return Err(problem);
         }
-        if let Some(request) = request {
+        if let Some((previous_request, request, prepared)) = replacement {
             if let Err(problem) = self.disconnect_locked().await {
                 self.restore_settings(previous)?;
                 return Err(problem);
             }
-            if let Err(problem) = self.connect_locked(&request).await {
+            if let Err(problem) = self.connect_prepared(&request, Some(prepared)).await {
                 self.restore_settings(previous)?;
                 // A failed takeover can leave a recovery journal. Repair it
                 // before starting the previous configuration.
                 if self.disconnect_locked().await.is_ok() {
-                    let _ = self.connect_locked(&request).await;
+                    let _ = self.connect_locked(&previous_request).await;
                 }
                 self.emit_session();
                 return Err(problem);
             }
         }
+        self.set_idle_policy(self.settings().policy());
         self.logs.info("settings", "设置已保存");
         self.emit_session();
         self.snapshot()
@@ -346,7 +414,7 @@ impl App {
     /// `refresh_core_versions`; this only reports presence.
     pub fn cores_status(&self) -> Vec<CoreStatus> {
         let cores = self.cores.read().expect("cores").clone();
-        [CoreKind::SingBox, CoreKind::Xray, CoreKind::Mihomo]
+        [CoreKind::SingBox]
             .into_iter()
             .map(|kind| {
                 let path = cores.path(kind).map(|path| path.display().to_string());
@@ -365,7 +433,7 @@ impl App {
     pub async fn refresh_core_versions(&self) -> Vec<CoreStatus> {
         let cores = self.cores.read().expect("cores").clone();
         let mut statuses = Vec::new();
-        for kind in [CoreKind::SingBox, CoreKind::Xray, CoreKind::Mihomo] {
+        for kind in [CoreKind::SingBox] {
             let mut status = CoreStatus {
                 kind,
                 installed: false,
@@ -377,7 +445,7 @@ impl App {
             if let Some(path) = cores.path(kind) {
                 status.installed = true;
                 status.path = Some(path.display().to_string());
-                match v2rayr_engine::cores::probe(kind, path).await {
+                match singport_engine::cores::probe(kind, path).await {
                     Ok(probe) => status.version = probe.version,
                     Err(error) => status.last_error = Some(error::from_engine(error)),
                 }
@@ -390,7 +458,7 @@ impl App {
     /// Download and install a kernel, then re-probe it.
     ///
     /// `url` and `sha256` are optional overrides; without them the pinned
-    /// release in `v2rayr_engine::default_release` is used. When a digest is
+    /// release in `singport_engine::default_release` is used. When a digest is
     /// known it is always verified before anything is replaced.
     pub async fn install_core(
         &self,
@@ -399,7 +467,7 @@ impl App {
         sha256: Option<String>,
     ) -> Result<CoreStatus, Problem> {
         let dir = self.paths.core_bin_dir();
-        let path = v2rayr_engine::download_core(kind, &dir, url.as_deref(), sha256.as_deref())
+        let path = singport_engine::download_core(kind, &dir, url.as_deref(), sha256.as_deref())
             .await
             .map_err(error::from_engine)?;
         self.logs.info(
@@ -414,7 +482,7 @@ impl App {
             .into_iter()
             .find(|status| status.kind == kind)
             .ok_or_else(|| {
-                Problem::new(v2rayr_domain::ErrorCode::CoreMissing.as_str(), false)
+                Problem::new(singport_domain::ErrorCode::CoreMissing.as_str(), false)
                     .with_detail(format!("{} 安装后仍不可用", kind.as_str()))
             })
     }
@@ -422,19 +490,14 @@ impl App {
     /// Point the app at a user-chosen kernel binary.
     pub fn set_core_path(&self, kind: CoreKind, path: Option<std::path::PathBuf>) {
         let mut cores = self.cores.write().expect("cores");
-        *cores = cores.clone().with_overrides(
-            (kind == CoreKind::SingBox).then(|| path.clone()).flatten(),
-            (kind == CoreKind::Xray).then(|| path.clone()).flatten(),
-            (kind == CoreKind::Mihomo).then(|| path.clone()).flatten(),
-        );
+        let _ = kind; // sing-box is the only kernel; the id keeps the API stable.
+        *cores = cores.clone().with_overrides(path);
     }
 
     pub fn rescan_cores(&self) {
-        let discovered = v2rayr_engine::CoreBinaries::discover_with_bundle(
+        let discovered = singport_engine::CoreBinaries::discover_with_bundle(
             &self.paths,
-            self.bundled_cores
-                .as_ref()
-                .map(|(binaries, _)| binaries.as_path()),
+            self.bundled_cores.as_deref(),
         );
         *self.cores.write().expect("cores") = discovered;
     }
@@ -451,15 +514,19 @@ impl App {
             api_version: API_VERSION,
             settings_schema: CURRENT_SCHEMA,
             db_schema,
-            commit: option_env!("V2RAYR_COMMIT").map(str::to_owned),
+            commit: option_env!("SINGPORT_COMMIT").map(str::to_owned),
         }
     }
 
     pub fn nodes(&self) -> Vec<NodeView> {
         let db = self.db.lock().expect("db");
-        let profiles = db
-            .list_profiles(self.sealer.as_ref(), None)
-            .unwrap_or_default();
+        let profiles = match db.list_profiles(self.sealer.as_ref(), None) {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                tracing::warn!(?error, "stored nodes could not be read");
+                Vec::new()
+            }
+        };
         let names = self.subscription_names(&db);
         profiles
             .into_iter()
@@ -476,7 +543,7 @@ impl App {
         let removed = self.db().delete_profile(id).map_err(error::from_store)?;
         if !removed {
             return Err(
-                Problem::new(v2rayr_domain::ErrorCode::NotFound.as_str(), false)
+                Problem::new(singport_domain::ErrorCode::NotFound.as_str(), false)
                     .with_detail("节点不存在".to_owned()),
             );
         }
@@ -503,12 +570,12 @@ impl App {
     /// (chains, raw custom JSON) have no stable URI form and are refused.
     pub fn share_link(&self, id: Uuid) -> Result<String, Problem> {
         let stored = self.node(id).ok_or_else(|| {
-            Problem::new(v2rayr_domain::ErrorCode::NotFound.as_str(), false)
+            Problem::new(singport_domain::ErrorCode::NotFound.as_str(), false)
                 .with_detail("节点不存在".to_owned())
         })?;
-        v2rayr_domain::export_share_link(&stored.profile).ok_or_else(|| {
+        singport_domain::export_share_link(&stored.profile).ok_or_else(|| {
             Problem::new(
-                v2rayr_domain::ErrorCode::UnsupportedProtocol.as_str(),
+                singport_domain::ErrorCode::UnsupportedProtocol.as_str(),
                 false,
             )
             .with_detail("该节点没有可分享的链接形式".to_owned())
@@ -545,15 +612,18 @@ impl App {
             .collect();
         if self.cores.read().expect("cores").installed().is_empty() {
             warnings.push(
-                Problem::new(v2rayr_domain::ErrorCode::CoreMissing.as_str(), false)
-                    .with_detail("未找到 sing-box / xray / mihomo 内核".to_owned()),
+                Problem::new(singport_domain::ErrorCode::CoreMissing.as_str(), false)
+                    .with_detail("未找到 sing-box 内核".to_owned()),
             );
         }
         Ok(AppSnapshot {
             version: self.version_info(),
             connection,
-            tun_available: v2rayr_platform::tun::provisioned(),
-            tun_rule_routing: v2rayr_platform::tun::RULE_ROUTING_SUPPORTED,
+            tun_available: singport_platform::tun::provisioned(),
+            tun_supported: singport_platform::tun::supported(),
+            tun_deployable: cfg!(windows),
+            tun_rule_routing: singport_platform::tun::rule_routing_ready(),
+            system_proxy_available: singport_platform::proxy::system_proxy_supported(),
             settings: settings.view(self.settings_revision.load(Ordering::Relaxed)),
             active_node,
             nodes,
@@ -564,14 +634,15 @@ impl App {
         })
     }
 
-    /// One traffic tick: read the control API, persist totals, emit.
+    /// One traffic tick: read the control API, persist totals, emit. The
+    /// first tick after a Rule or Direct connection also runs the node probe.
     pub async fn poll_traffic(&self) -> Option<TrafficView> {
         if self.check_kernel_exit().await {
             return None;
         }
         let (port, secret, probe) = {
             let mut session = self.session.lock().expect("session");
-            if session.phase() != v2rayr_ipc::ConnectionPhase::Connected {
+            if session.phase() != singport_ipc::ConnectionPhase::Connected {
                 return None;
             }
             (
@@ -583,10 +654,10 @@ impl App {
         let counters = probe.totals().await;
         let at = std::time::Instant::now();
         let now = Utc::now();
-        let guard = self.op_lock.try_lock();
         let recorded = {
+            let guard = self.op_lock.try_lock();
             let mut session = self.session.lock().expect("session");
-            let current = session.phase() == v2rayr_ipc::ConnectionPhase::Connected
+            let current = session.phase() == singport_ipc::ConnectionPhase::Connected
                 && session.api_port() == Some(port)
                 && session.api_secret() == secret;
             if current {
@@ -617,18 +688,104 @@ impl App {
                 }
             }
         };
-        let (view, (down, up), prune) = recorded?;
-        {
-            let db = self.db.lock().expect("db");
-            let _ = db.record_tick(
-                now,
-                down,
-                up,
-                prune.then_some(now - chrono::Duration::hours(1)),
-            );
+        // Emit this tick before waiting on the node probe, so the probe can
+        // never hold back the traffic update or the next tick.
+        let view = match recorded {
+            Some((view, (down, up), prune)) => {
+                {
+                    let db = self.db.lock().expect("db");
+                    let _ = db.record_tick(
+                        now,
+                        down,
+                        up,
+                        prune.then_some(now - chrono::Duration::hours(1)),
+                    );
+                }
+                self.events.emit(EventName::TRAFFIC, json!(view));
+                Some(view)
+            }
+            None => None,
+        };
+        self.probe_node(port, &secret).await;
+        view
+    }
+
+    /// The node probe a Rule or Direct connection owes: one request through
+    /// the kernel's probe inbound, which is routed to the node by
+    /// construction, so the route rules cannot send it direct. The result only
+    /// feeds the status badge; the connection phase is never changed by it.
+    async fn probe_node(&self, port: u16, secret: &str) {
+        let probe_port = {
+            let mut session = self.session.lock().expect("session");
+            // Only the session that asked for this poll may consume its probe;
+            // a late tick from a replaced session must not clear the new one's.
+            if session.phase() != ConnectionPhase::Connected
+                || session.api_port() != Some(port)
+                || session.api_secret() != secret
+            {
+                None
+            } else {
+                let probe_port = session
+                    .probe_pending
+                    .then(|| session.probe.clone())
+                    .flatten()
+                    .map(|(port, password)| (port, password, session.probe_udp));
+                session.probe_pending = false;
+                probe_port
+            }
+        };
+        let Some((probe_port, password, udp)) = probe_port else {
+            return;
+        };
+        let at = Utc::now();
+        let attempt = tokio::time::timeout(
+            NODE_PROBE_TIMEOUT,
+            diagnostics::probe(
+                &self.paths().core_log("sing-box"),
+                probe_port,
+                &self.probe_url,
+                &password,
+                udp,
+            ),
+        )
+        .await;
+        let unavailable = |detail: String| NodeProbe {
+            status: NodeProbeStatus::Unavailable,
+            latency_ms: None,
+            detail: Some(detail.chars().take(200).collect()),
+            at,
+        };
+        let probe_result = match attempt {
+            Ok(Ok(delay)) => NodeProbe {
+                status: NodeProbeStatus::Ok,
+                latency_ms: Some(delay),
+                detail: None,
+                at,
+            },
+            Ok(Err(error)) => unavailable(error.detail.unwrap_or_else(|| "节点探测失败".into())),
+            Err(_) => unavailable("节点探测超时".into()),
+        };
+        if probe_result.status == NodeProbeStatus::Ok {
+            let delay = probe_result.latency_ms.unwrap_or_default();
+            self.logs
+                .info("session", format!("节点探测：可用，{delay} ms"));
+        } else {
+            let detail = probe_result.detail.clone().unwrap_or_default();
+            self.logs
+                .warn("session", format!("节点探测：不可用（{detail}）"));
         }
-        self.events.emit(EventName::TRAFFIC, json!(view));
-        Some(view)
+        {
+            let mut session = self.session.lock().expect("session");
+            // The session may have been replaced while the probe was in flight.
+            if session.phase() != ConnectionPhase::Connected
+                || session.api_port() != Some(port)
+                || session.api_secret() != secret
+            {
+                return;
+            }
+            session.node_probe = Some(probe_result);
+        }
+        self.emit_session();
     }
 
     /// Total traffic counters from the store, used to seed a fresh session.
@@ -726,7 +883,7 @@ impl App {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
-        match serde_json::from_str::<v2rayr_platform::TakeoverSnapshot>(&raw) {
+        match serde_json::from_str::<singport_platform::TakeoverSnapshot>(&raw) {
             Ok(snapshot) => {
                 let result = if snapshot.target.is_some() {
                     self.proxy.restore(&snapshot)
@@ -762,10 +919,10 @@ impl App {
 
     pub(crate) fn write_takeover_journal(
         &self,
-        snapshot: &v2rayr_platform::TakeoverSnapshot,
-    ) -> Result<(), v2rayr_platform::PlatformError> {
+        snapshot: &singport_platform::TakeoverSnapshot,
+    ) -> Result<(), singport_platform::PlatformError> {
         let body = serde_json::to_vec_pretty(snapshot)
-            .map_err(|error| v2rayr_platform::PlatformError::InvalidState(error.to_string()))?;
+            .map_err(|error| singport_platform::PlatformError::InvalidState(error.to_string()))?;
         write_atomic(&self.paths.takeover_snapshot(), &body)?;
         Ok(())
     }
@@ -793,11 +950,10 @@ impl App {
     }
 }
 
-/// Which kernel a node will run on, mirroring the capability matrix. Nodes the
-/// installed kernels cannot serve are still listed with their preferred kernel
-/// so the UI can explain why they fail to connect.
+/// Which kernel a node will run on. sing-box is the only kernel; nodes it
+/// cannot serve still list it so the UI can explain why they fail to connect.
 pub fn capability_core(profile: &Profile) -> CoreKind {
-    choose_core(profile, None).unwrap_or(CoreKind::SingBox)
+    choose_core(profile).unwrap_or(CoreKind::SingBox)
 }
 
 pub fn node_view_of(stored: StoredProfile, names: &[(Uuid, String)], core: CoreKind) -> NodeView {
@@ -825,13 +981,13 @@ pub fn node_view_of(stored: StoredProfile, names: &[(Uuid, String)], core: CoreK
     }
 }
 
-pub fn latency_view(sample: &LatencySample) -> v2rayr_ipc::LatencyView {
-    v2rayr_ipc::LatencyView {
+pub fn latency_view(sample: &LatencySample) -> singport_ipc::LatencyView {
+    singport_ipc::LatencyView {
         ms: sample.ms,
         method: match sample.method.as_str() {
-            "http" => v2rayr_ipc::LatencyMethod::Http,
-            "through-kernel" => v2rayr_ipc::LatencyMethod::ThroughKernel,
-            _ => v2rayr_ipc::LatencyMethod::Tcp,
+            "http" => singport_ipc::LatencyMethod::Http,
+            "through-kernel" => singport_ipc::LatencyMethod::ThroughKernel,
+            _ => singport_ipc::LatencyMethod::Tcp,
         },
         tested_at: sample.tested_at,
     }
@@ -852,6 +1008,8 @@ fn protocol_ids(kind: CoreKind) -> Vec<String> {
             "vmess",
             "trojan",
             "shadowsocks",
+            "socks",
+            "http",
             "hysteria2",
             "tuic",
             "anytls",
@@ -861,33 +1019,18 @@ fn protocol_ids(kind: CoreKind) -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect(),
-        CoreKind::Xray => ["vless", "vmess", "trojan", "shadowsocks", "socks", "http"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        CoreKind::Mihomo => [
-            "vless",
-            "vmess",
-            "trojan",
-            "shadowsocks",
-            "hysteria2",
-            "tuic",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
     }
 }
 
 /// Translate a user rule row into the emitter's rule kind.
-pub fn config_rule_kind(kind: v2rayr_store::RuleKind) -> ConfigRuleKind {
+pub fn config_rule_kind(kind: singport_store::RuleKind) -> ConfigRuleKind {
     match kind {
-        v2rayr_store::RuleKind::Domain => ConfigRuleKind::Domain,
-        v2rayr_store::RuleKind::DomainSuffix => ConfigRuleKind::DomainSuffix,
-        v2rayr_store::RuleKind::IpCidr => ConfigRuleKind::IpCidr,
-        v2rayr_store::RuleKind::Process => ConfigRuleKind::Process,
-        v2rayr_store::RuleKind::GeoIp => ConfigRuleKind::GeoIp,
-        v2rayr_store::RuleKind::GeoSite => ConfigRuleKind::GeoSite,
+        singport_store::RuleKind::Domain => ConfigRuleKind::Domain,
+        singport_store::RuleKind::DomainSuffix => ConfigRuleKind::DomainSuffix,
+        singport_store::RuleKind::IpCidr => ConfigRuleKind::IpCidr,
+        singport_store::RuleKind::Process => ConfigRuleKind::Process,
+        singport_store::RuleKind::GeoIp => ConfigRuleKind::GeoIp,
+        singport_store::RuleKind::GeoSite => ConfigRuleKind::GeoSite,
     }
 }
 
@@ -901,7 +1044,7 @@ fn apply_autostart(settings: &Settings) -> Result<(), Problem> {
     {
         let program = std::env::current_exe()
             .map_err(|error| error::internal(format!("无法定位可执行文件: {error}")))?;
-        v2rayr_platform::autostart::set_login_start(settings.startup.launch_at_login, &program)
+        singport_platform::autostart::set_login_start(settings.startup.launch_at_login, &program)
             .map_err(error::from_platform)?;
     }
     Ok(())
@@ -913,7 +1056,7 @@ pub use settings::Settings;
 pub use subscriptions::RefreshReport;
 
 pub(crate) fn fingerprint_for(profile: &Profile) -> String {
-    v2rayr_domain::fingerprint::fingerprint(profile, v2rayr_domain::fingerprint::DEFAULT_SALT)
+    singport_domain::fingerprint::fingerprint(profile, singport_domain::fingerprint::DEFAULT_SALT)
 }
 
 #[cfg(test)]
@@ -927,15 +1070,15 @@ pub(crate) mod test_support {
     impl SystemProxy for NoopProxy {
         fn capture(
             &self,
-        ) -> Result<v2rayr_platform::SystemProxyState, v2rayr_platform::PlatformError> {
-            Ok(v2rayr_platform::SystemProxyState::default())
+        ) -> Result<singport_platform::SystemProxyState, singport_platform::PlatformError> {
+            Ok(singport_platform::SystemProxyState::default())
         }
 
         fn apply(
             &self,
-            target: &v2rayr_platform::proxy::ProxyTarget,
-        ) -> Result<v2rayr_platform::TakeoverSnapshot, v2rayr_platform::PlatformError> {
-            Ok(v2rayr_platform::TakeoverSnapshot {
+            target: &singport_platform::proxy::ProxyTarget,
+        ) -> Result<singport_platform::TakeoverSnapshot, singport_platform::PlatformError> {
+            Ok(singport_platform::TakeoverSnapshot {
                 services: Vec::new(),
                 applied_endpoint: target.http.clone(),
                 applied_pac: target.pac.clone(),
@@ -947,22 +1090,22 @@ pub(crate) mod test_support {
 
         fn restore(
             &self,
-            _snapshot: &v2rayr_platform::TakeoverSnapshot,
-        ) -> Result<(), v2rayr_platform::PlatformError> {
+            _snapshot: &singport_platform::TakeoverSnapshot,
+        ) -> Result<(), singport_platform::PlatformError> {
             Ok(())
         }
 
         fn clear(
             &self,
-            _endpoint: &v2rayr_platform::ProxyEndpoint,
-        ) -> Result<(), v2rayr_platform::PlatformError> {
+            _endpoint: &singport_platform::ProxyEndpoint,
+        ) -> Result<(), singport_platform::PlatformError> {
             Ok(())
         }
     }
 
     pub fn temp_app() -> Arc<App> {
         let root = std::env::temp_dir().join(format!(
-            "v2rayr-test-{}-{}",
+            "singport-test-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));

@@ -4,10 +4,10 @@
 //! validated, fingerprinted, and duplicates collapse onto the existing row. A
 //! partially broken paste reports per-line failures instead of failing whole.
 
+use singport_domain::Profile;
+use singport_ipc::{ImportFailure, ImportReport, Problem, SubscriptionView};
+use singport_store::ProfileUpsert;
 use uuid::Uuid;
-use v2rayr_domain::Profile;
-use v2rayr_ipc::{ImportFailure, ImportReport, Problem, SubscriptionView};
-use v2rayr_store::ProfileUpsert;
 
 use crate::{App, fingerprint_for, url_host};
 
@@ -34,12 +34,12 @@ impl App {
         // single "empty input" failure row instead of a hard error.
         let (format, preview) = if request.text.trim().is_empty() {
             (
-                v2rayr_domain::SubscriptionFormat::Links,
-                v2rayr_domain::parse_share_links(&request.text)
-                    .dedupe(v2rayr_domain::fingerprint::DEFAULT_SALT),
+                singport_domain::SubscriptionFormat::Links,
+                singport_domain::parse_share_links(&request.text)
+                    .dedupe(singport_domain::fingerprint::DEFAULT_SALT),
             )
         } else {
-            v2rayr_engine::preview_from_body(&request.text).map_err(crate::error::from_engine)?
+            singport_engine::preview_from_body(&request.text).map_err(crate::error::from_engine)?
         };
         Ok(self.import_preview(
             preview,
@@ -51,7 +51,7 @@ impl App {
     /// Store an already-parsed preview (used by subscription refresh too).
     pub(crate) fn import_preview(
         &self,
-        preview: v2rayr_domain::ImportPreview,
+        preview: singport_domain::ImportPreview,
         subscription_id: Option<Uuid>,
         detected: Option<String>,
     ) -> ImportSummary {
@@ -140,11 +140,10 @@ impl App {
         name: Option<&str>,
         auto_update: bool,
     ) -> Result<SubscriptionView, Problem> {
-        v2rayr_engine::fetcher::validate_subscription_url(url)
+        singport_engine::fetcher::validate_subscription_url(url)
             .map_err(crate::error::from_engine)?;
-        let settings = self.settings();
         let db = self.db();
-        let upsert = v2rayr_store::SubscriptionUpsert {
+        let upsert = singport_store::SubscriptionUpsert {
             name: name
                 .map(str::to_owned)
                 .filter(|name| !name.trim().is_empty())
@@ -152,7 +151,8 @@ impl App {
             url: url.to_owned(),
             enabled: true,
             auto_update,
-            interval_hours: settings.subscription.interval_hours,
+            // Node subscriptions keep their own schedule (the store default).
+            interval_hours: 12,
         };
         let stored = db
             .add_subscription(&upsert)
@@ -174,7 +174,7 @@ impl App {
         drop(db);
         if !removed {
             return Err(
-                Problem::new(v2rayr_domain::ErrorCode::NotFound.as_str(), false)
+                Problem::new(singport_domain::ErrorCode::NotFound.as_str(), false)
                     .with_detail("订阅不存在".to_owned()),
             );
         }

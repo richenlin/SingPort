@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use singport_domain::CoreKind;
 use uuid::Uuid;
-use v2rayr_domain::CoreKind;
 
 use crate::error::Problem;
 use crate::snapshot::{RoutingPolicy, TakeoverMode};
@@ -151,6 +151,11 @@ pub struct SessionRequest {
     pub mode: Option<TakeoverMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<RoutingPolicy>,
+    /// Consent to run TUN as Global when the rule preflight fails on this
+    /// platform or rule set. Without it the request fails with
+    /// `tun_rules_unsupported` instead of silently falling back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_tun_global_fallback: Option<bool>,
 }
 
 #[cfg(test)]
@@ -192,13 +197,16 @@ mod tests {
 #[serde(rename_all = "camelCase")]
 pub struct RuleView {
     pub id: Uuid,
-    /// `domain` | `domain-suffix` | `ip-cidr` | `process` | `geoip` | `geosite`.
+    /// `domain` | `domain-suffix` | `ip-cidr` | `process` | `geo-ip` | `geo-site`.
     pub kind: String,
     pub value: String,
     #[serde(default)]
-    pub applications: Vec<v2rayr_domain::RuleApplication>,
+    pub applications: Vec<singport_domain::RuleApplication>,
     /// `proxy` | `direct` | `block`.
     pub action: String,
     pub enabled: bool,
     pub position: i32,
+    /// Why this rule cannot take effect in the current setup, when it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_reason: Option<String>,
 }

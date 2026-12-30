@@ -2,7 +2,7 @@
 //!
 //! The page saves one group at a time, so the wire format is "one group of
 //! values" rather than a giant flat object. Groups are `deny_unknown_fields` on
-//! the receiving side (in `v2rayr-app`), which turns a UI/backend drift into a
+//! the receiving side (in `singport-app`), which turns a UI/backend drift into a
 //! loud error instead of a silently ignored setting.
 
 use serde::{Deserialize, Serialize};
@@ -24,16 +24,6 @@ pub enum Language {
     System,
     ZhCn,
     EnUs,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CoreOverride {
-    /// Pick a kernel per node using the capability matrix.
-    Auto,
-    SingBox,
-    Xray,
-    Mihomo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,18 +57,12 @@ pub struct InboundSettings {
     /// a fixed port the user asked for, and a conflict is surfaced instead of
     /// being silently replaced.
     pub mixed_port: u16,
-    #[serde(default)]
-    pub dokodemo_listen_port: u16,
-    #[serde(default)]
-    pub dokodemo_address: String,
-    #[serde(default)]
-    pub dokodemo_target_port: u16,
     pub allow_lan: bool,
     #[serde(default)]
     pub lan_bind: String,
+    /// Keep private networks (10/8, 172.16/12, 192.168/16, fc00::/7) direct in
+    /// every routing policy. Loopback and link-local ranges are always direct.
     pub bypass_local: bool,
-    /// Extra bypass rules, one domain or IP per line.
-    pub bypass_extra: String,
     pub tun_enabled: bool,
 }
 
@@ -86,13 +70,9 @@ impl Default for InboundSettings {
     fn default() -> Self {
         Self {
             mixed_port: 0,
-            dokodemo_listen_port: 0,
-            dokodemo_address: String::new(),
-            dokodemo_target_port: 0,
             allow_lan: false,
             lan_bind: String::new(),
             bypass_local: true,
-            bypass_extra: String::new(),
             tun_enabled: false,
         }
     }
@@ -105,7 +85,7 @@ pub struct RoutingSettings {
     pub rule_set_enabled: bool,
     pub block_ads: bool,
     pub dns_strategy: String,
-    /// Comma separated DNS servers; empty means "use the system resolver".
+    /// One DNS server per line; empty means "use the system resolver".
     pub dns_servers: String,
     pub fake_ip: bool,
 }
@@ -126,7 +106,11 @@ impl Default for RoutingSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubscriptionSettings {
+    #[serde(default = "default_pac_url")]
+    pub pac_url: String,
+    /// PAC cache lifetime. Node subscriptions store independent intervals.
     pub interval_hours: u32,
+    /// Refresh PAC on the first proxy connection after launch.
     pub update_on_start: bool,
     pub concurrency: u8,
     pub timeout_secs: u32,
@@ -135,14 +119,19 @@ pub struct SubscriptionSettings {
     pub keep_removed_nodes: bool,
 }
 
+fn default_pac_url() -> String {
+    "https://raw.githubusercontent.com/2dust/v2rayN/master/v2rayN/ServiceLib/Sample/pac".to_owned()
+}
+
 impl Default for SubscriptionSettings {
     fn default() -> Self {
         Self {
+            pac_url: default_pac_url(),
             interval_hours: 12,
             update_on_start: false,
             concurrency: 4,
             timeout_secs: 10,
-            user_agent: concat!("v2rayR/", env!("CARGO_PKG_VERSION")).to_owned(),
+            user_agent: concat!("Singport/", env!("CARGO_PKG_VERSION")).to_owned(),
             keep_removed_nodes: false,
         }
     }
@@ -171,7 +160,8 @@ impl Default for AppearanceSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdvancedSettings {
-    pub core_override: CoreOverride,
+    #[serde(default)]
+    pub port_forwarding: singport_domain::forwarding::PortForwarding,
     pub log_level: LogLevel,
     pub tun_mtu: u16,
     pub sniffing: bool,
@@ -183,10 +173,10 @@ pub struct AdvancedSettings {
 impl Default for AdvancedSettings {
     fn default() -> Self {
         Self {
-            core_override: CoreOverride::Auto,
-            // Info makes the kernels log every connection (three lines per
-            // request for Xray); a resident proxy should not write that by default.
+            // Info makes the kernel log every connection; a resident proxy
+            // should not write that by default.
             log_level: LogLevel::Warn,
+            port_forwarding: Default::default(),
             tun_mtu: 1500,
             sniffing: true,
             tcp_fast_open: true,
@@ -262,7 +252,13 @@ mod tests {
         );
         assert_eq!(settings.appearance.theme, Theme::System);
         assert_eq!(settings.appearance.language, Language::System);
-        assert_eq!(settings.advanced.core_override, CoreOverride::Auto);
+        assert!(
+            serde_json::to_value(&settings.advanced)
+                .expect("serialize")
+                .get("coreOverride")
+                .is_none(),
+            "the retired core-override key must not come back"
+        );
     }
 
     #[test]
@@ -270,7 +266,6 @@ mod tests {
         let json = serde_json::to_value(SettingsView::default()).expect("serialize");
         assert!(json["inbound"]["mixedPort"].is_number());
         assert_eq!(json["appearance"]["theme"], "system");
-        assert_eq!(json["advanced"]["coreOverride"], "auto");
         assert_eq!(json["routing"]["policy"], "rule");
     }
 
@@ -280,7 +275,6 @@ mod tests {
             "mixedPort": 10808,
             "allowLan": false,
             "bypassLocal": true,
-            "bypassExtra": "",
             "tunEnabled": false,
             "surprise": 1
         }))

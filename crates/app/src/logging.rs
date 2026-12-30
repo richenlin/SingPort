@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use singport_ipc::{LogEntry, LogLevel};
 use tokio::sync::broadcast;
-use v2rayr_ipc::{LogEntry, LogLevel};
 
 const CAPACITY: usize = 2_000;
 

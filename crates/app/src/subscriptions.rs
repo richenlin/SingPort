@@ -8,11 +8,11 @@
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
+use singport_domain::{ExistingNode, fingerprint::DEFAULT_SALT, plan_merge};
+use singport_engine::{EngineError, Fetcher};
+use singport_ipc::{ImportFailure, Problem};
+use singport_store::ProfileUpsert;
 use uuid::Uuid;
-use v2rayr_domain::{ExistingNode, fingerprint::DEFAULT_SALT, plan_merge};
-use v2rayr_engine::{EngineError, Fetcher};
-use v2rayr_ipc::{ImportFailure, Problem};
-use v2rayr_store::ProfileUpsert;
 
 use crate::{App, SubscriptionQuota, fingerprint_for};
 
@@ -60,7 +60,7 @@ impl App {
                 return RefreshReport::failed(
                     id,
                     String::new(),
-                    Problem::new(v2rayr_domain::ErrorCode::NotFound.as_str(), false)
+                    Problem::new(singport_domain::ErrorCode::NotFound.as_str(), false)
                         .with_detail("订阅不存在".to_owned()),
                 );
             }
@@ -211,7 +211,8 @@ impl App {
     /// Refresh every subscription that is due. Errors are reported per
     /// subscription; one dead provider must not stop the others.
     pub async fn refresh_due_subscriptions(&self) -> Vec<RefreshReport> {
-        let due = match self.db().due_subscriptions(Utc::now()) {
+        let eligible = |item: &singport_store::StoredSubscription| item.is_due(Utc::now());
+        let due = match self.db().list_subscriptions() {
             Ok(due) => due,
             Err(error) => {
                 self.logs
@@ -220,7 +221,7 @@ impl App {
             }
         };
         let mut reports = Vec::with_capacity(due.len());
-        for subscription in due {
+        for subscription in due.into_iter().filter(&eligible) {
             let _guard = self.subscription_refresh_lock.lock().await;
             // A manual refresh may have completed while the timer was waiting.
             if self
@@ -228,7 +229,9 @@ impl App {
                 .subscription(subscription.id)
                 .ok()
                 .flatten()
-                .is_some_and(|item| item.is_due(Utc::now()))
+                .is_some_and(|item| {
+                    eligible(&item) && item.last_updated_at == subscription.last_updated_at
+                })
             {
                 reports.push(self.refresh_subscription_locked(subscription.id).await);
             }
@@ -301,6 +304,37 @@ mod tests {
         format!(
             "vless://11111111-1111-1111-1111-111111111111@{a}:{port}?security=tls&sni={a}#{a}\n"
         )
+    }
+
+    #[tokio::test]
+    async fn pac_preferences_do_not_change_node_refresh_or_new_node_intervals() {
+        let app = temp_app();
+        let port =
+            spawn("trojan://pw@second.example.com:443?sni=second.example.com#Second\n").await;
+        let add = |key, auto| {
+            app.add_subscription(&format!("http://127.0.0.1:{port}/{key}"), None, auto)
+                .unwrap()
+                .id
+        };
+        {
+            let mut settings = app.settings.write().unwrap();
+            settings.subscription.update_on_start = true;
+            settings.subscription.interval_hours = 29;
+        }
+        let active = add("auto", true);
+        assert_eq!(
+            app.db()
+                .subscription(active)
+                .unwrap()
+                .unwrap()
+                .interval_hours,
+            12
+        );
+        let disabled = add("disabled", true);
+        add("manual", false);
+        app.db().set_subscription_enabled(disabled, false).unwrap();
+        assert!(app.refresh_subscription(active).await.error.is_none());
+        assert!(app.refresh_due_subscriptions().await.is_empty());
     }
 
     #[tokio::test]

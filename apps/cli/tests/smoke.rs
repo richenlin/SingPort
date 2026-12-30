@@ -3,11 +3,18 @@
 use std::process::Command;
 
 fn run(home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_v2rayr"))
+    // Run a copy of the binary from a fresh directory: the real one ships next
+    // to the kernel sidecar, and these tests are about a machine without one.
+    let dir = tempfile::tempdir().expect("binary dir");
+    let binary = dir
+        .path()
+        .join(format!("singport{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_singport"), &binary).expect("copy binary");
+    let output = Command::new(&binary)
         .args(args)
-        .env("V2RAYR_HOME", home)
+        .env("SINGPORT_HOME", home)
         .output()
-        .expect("run v2rayr");
+        .expect("run singport");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),

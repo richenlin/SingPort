@@ -1,7 +1,7 @@
 //! The one error shape the UI understands.
 
 use serde::{Deserialize, Serialize};
-use v2rayr_domain::{CoreKind, DomainError, ErrorCode};
+use singport_domain::{CoreKind, DomainError, ErrorCode};
 
 /// A user-presentable failure.
 ///

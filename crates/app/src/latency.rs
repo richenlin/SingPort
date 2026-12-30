@@ -9,9 +9,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use singport_domain::ErrorCode;
+use singport_ipc::{LatencyMethod, LatencyResult, Problem};
 use uuid::Uuid;
-use v2rayr_domain::ErrorCode;
-use v2rayr_ipc::{LatencyMethod, LatencyResult, Problem};
 
 use crate::{App, latency_view};
 
@@ -57,7 +57,7 @@ impl App {
             let semaphore = Arc::clone(&semaphore);
             tasks.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire().await.expect("semaphore");
-                let outcome = v2rayr_engine::tcp_latency(&address, port, PER_NODE_TIMEOUT).await;
+                let outcome = singport_engine::tcp_latency(&address, port, PER_NODE_TIMEOUT).await;
                 (id, outcome)
             }));
         }
@@ -82,7 +82,7 @@ impl App {
                         .map_err(crate::error::from_store)?;
                     results.push(LatencyResult {
                         id,
-                        latency: Some(v2rayr_ipc::LatencyView {
+                        latency: Some(singport_ipc::LatencyView {
                             ms,
                             method: LatencyMethod::Tcp,
                             tested_at: chrono::Utc::now(),
@@ -114,7 +114,7 @@ impl App {
     }
 
     /// Last stored latency for one node, already projected for the wire.
-    pub fn latency_of(&self, id: Uuid) -> Option<v2rayr_ipc::LatencyView> {
+    pub fn latency_of(&self, id: Uuid) -> Option<singport_ipc::LatencyView> {
         self.node(id)
             .and_then(|stored| stored.latency)
             .as_ref()

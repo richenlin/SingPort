@@ -37,9 +37,9 @@ with tempfile.TemporaryDirectory() as raw:
     tls.load_cert_chain(str(cert), str(key))
     server.socket = tls.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = {**os.environ, "SSL_CERT_FILE": str(cert), "V2RAYR_WEBDAV_PASSWORD": "secret"}
+    env = {**os.environ, "SSL_CERT_FILE": str(cert), "SINGPORT_WEBDAV_PASSWORD": "secret"}
     url = f"https://127.0.0.1:{server.server_port}/backup.json"
-    cli = os.environ["V2RAYR_TEST_CLI"]
+    cli = os.environ["SINGPORT_TEST_CLI"]
     def run(*args, expect=True):
         p = subprocess.run([cli, "--home", str(path/"home"), "backup", *map(str, args)],
                            env=env, text=True, capture_output=True)

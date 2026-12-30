@@ -1,5 +1,5 @@
 [package]
-name = "v2rayr-ipc"
+name = "singport-ipc"
 description = "Serialisable request/response DTOs shared by the desktop shell, CLI and UI"
 version.workspace = true
 edition.workspace = true
@@ -14,4 +14,4 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
-v2rayr-domain = { path = "../domain" }
+singport-domain = { path = "../domain" }

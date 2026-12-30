@@ -7,9 +7,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use v2rayr_domain::RuleApplication;
-use v2rayr_ipc::{AppearanceSettings, ConnectionPhase, Problem, RoutingPolicy};
-use v2rayr_store::{RuleAction, RuleKind};
+use singport_domain::RuleApplication;
+use singport_ipc::{AppearanceSettings, ConnectionPhase, Problem, RoutingPolicy};
+use singport_store::{RuleAction, RuleKind};
 
 use crate::{
     App, error,
@@ -48,8 +48,8 @@ impl PortableBackup {
         if bytes.len() > MAX_BYTES {
             return Err(Problem::config("备份超过 4 MiB"));
         }
-        let backup: Self =
-            serde_json::from_slice(bytes).map_err(|_| Problem::config("无效的 v2rayR 便携备份"))?;
+        let backup: Self = serde_json::from_slice(bytes)
+            .map_err(|_| Problem::config("无效的 Singport 便携备份"))?;
         if backup.version != VERSION
             || backup.rules.len() > MAX_RULES
             || !(1..=168).contains(&backup.subscription_interval_hours)
@@ -342,10 +342,8 @@ mod tests {
     async fn scoped_backup_rules_do_not_merge_with_wildcard_rules() {
         let source = crate::test_support::temp_app();
         let target = crate::test_support::temp_app();
-        let application = RuleApplication {
-            path: "/Applications/Example.app/Contents/MacOS/Example".to_owned(),
-            sha256: "a".repeat(64),
-        };
+        let application =
+            RuleApplication::from_path("/Applications/Example.app/Contents/MacOS/Example");
         source
             .add_rule_for_applications(
                 "domain",
