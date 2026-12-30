@@ -21,6 +21,10 @@ pub fn fingerprint(profile: &Profile, salt: &[u8]) -> String {
 
 /// Default salt for tests and for the very first launch, before the real salt
 /// has been generated.
+///
+/// The bytes predate the 0.2.0 rename (v2rayR). Stored node fingerprints are
+/// computed with them, so they must stay as they are: changing the salt would
+/// make every existing node look new to dedupe.
 pub const DEFAULT_SALT: &[u8] = b"v2rayr-default-salt";
 
 #[cfg(test)]
@@ -38,6 +42,12 @@ mod tests {
                 password: Secret::new("pw"),
             },
         )
+    }
+
+    #[test]
+    fn the_default_salt_is_never_rotated() {
+        // Written into every stored fingerprint since 0.1.
+        assert_eq!(DEFAULT_SALT, b"v2rayr-default-salt");
     }
 
     #[test]

@@ -153,6 +153,16 @@ fn outbound_to_profile(outbound: &Value) -> Result<Profile, String> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         }),
+        "naive" => Protocol::Naive(crate::model::Naive {
+            username: str_field(outbound, "username")
+                .ok_or("Naive 缺少用户名")?
+                .to_owned(),
+            password: Secret::new(str_field(outbound, "password").ok_or("Naive 缺少密码")?),
+            quic: match outbound.get("quic") {
+                Some(value) => value.as_bool().ok_or("Naive quic 必须为布尔值")?,
+                None => false,
+            },
+        }),
         "anytls" => Protocol::AnyTls(AnyTls {
             password: Secret::new(str_field(outbound, "password").unwrap_or_default()),
         }),
@@ -189,6 +199,16 @@ fn outbound_to_profile(outbound: &Value) -> Result<Profile, String> {
     let transport = transport_of(outbound)?;
     let tls = tls_of(outbound);
     let mut profile = Profile::new(remark, server.to_owned(), port, protocol);
+    if matches!(profile.protocol, Protocol::Socks { .. }) {
+        match outbound.get("version") {
+            None => {}
+            Some(version) => match version.as_str() {
+                Some("4" | "4a") => profile.extra = serde_json::json!({"socks_version":version}),
+                Some("5") => {}
+                _ => return Err("不支持的 SOCKS 版本".into()),
+            },
+        }
+    }
     profile.transport = transport;
     profile.tls = tls;
     profile.mux = None;
@@ -328,6 +348,13 @@ fn transport_of(outbound: &Value) -> Result<Transport, String> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         },
+        "quic"
+            if transport
+                .as_object()
+                .is_some_and(|fields| fields.len() != 1) =>
+        {
+            return Err("QUIC 传输仅支持 type 字段，请检查是否包含额外的加密或伪装参数".into());
+        }
         "quic" => Transport::Quic {
             security: crate::model::QuicSecurity::None,
             key: Secret::new(""),
@@ -400,6 +427,41 @@ mod tests {
             Some(vec!["h3".to_owned()])
         );
         assert!(matches!(&tuic.protocol, Protocol::Tuic(t) if t.congestion.is_some()));
+    }
+
+    #[test]
+    fn quic_import_does_not_drop_transport_options() {
+        let mut node = serde_json::json!({"transport":{"type":"quic"}});
+        assert!(matches!(transport_of(&node), Ok(Transport::Quic { .. })));
+        node["transport"]["key"] = serde_json::json!("test");
+        assert!(transport_of(&node).is_err());
+    }
+
+    #[test]
+    fn naive_import_preserves_quic_and_sni() {
+        let mut input = serde_json::json!({"type":"naive","server":"127.0.0.1","server_port":443,"username":"test","password":"demo","tls":{"enabled":true,"server_name":"edge.example.com"}});
+        for quic in [false, true] {
+            input["quic"] = serde_json::json!(quic);
+            let node = outbound_to_profile(&input).unwrap();
+            assert!(matches!(node.protocol,Protocol::Naive(ref auth) if auth.quic==quic));
+            assert_eq!(node.tls.unwrap().sni.as_deref(), Some("edge.example.com"));
+        }
+        input["quic"] = serde_json::json!("false");
+        assert!(outbound_to_profile(&input).is_err());
+    }
+
+    #[test]
+    fn socks_import_preserves_the_wire_version() {
+        for version in ["4", "4a", "5"] {
+            let input = serde_json::json!({"type":"socks","server":"example.com","server_port":1080,"version":version});
+            let imported = parse_singbox_config(&input).unwrap();
+            assert_eq!(
+                imported.profiles[0].extra["socks_version"]
+                    .as_str()
+                    .unwrap_or("5"),
+                version
+            );
+        }
     }
 
     #[test]

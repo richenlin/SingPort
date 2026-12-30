@@ -2,11 +2,11 @@
 //!
 //! This is the cheap, deterministic half of "the kernel would accept this":
 //! duplicate tags, dangling route targets, ports that collide. The expensive
-//! half is `sing-box check` / `xray -test`, which the engine crate runs and
-//! which cannot run in unit tests (no kernel binary on CI).
+//! half is `sing-box check`, which the engine crate runs and which cannot run
+//! in unit tests (no kernel binary on CI).
 
 use serde_json::Value;
-use v2rayr_domain::CoreKind;
+use singport_domain::CoreKind;
 
 use crate::{ConfigError, Format};
 
@@ -16,7 +16,6 @@ pub fn validate(core: CoreKind, format: Format, body: &str) -> Result<(), Config
             let value: Value = serde_json::from_str(body)?;
             validate_json(core, &value)
         }
-        Format::Yaml => validate_yaml(body),
     }
 }
 
@@ -48,15 +47,11 @@ fn validate_json(core: CoreKind, value: &Value) -> Result<(), ConfigError> {
         tags.push(tag.to_owned());
     }
 
-    // Route targets must exist (sing-box `outbound` / Xray `outboundTag`).
-    let route = value.get("route").or_else(|| value.get("routing"));
-    if let Some(route) = route {
+    // Route targets must exist.
+    if let Some(route) = value.get("route") {
         if let Some(rules) = route.get("rules").and_then(Value::as_array) {
             for rule in rules {
-                if let Some(target) = rule
-                    .get("outbound")
-                    .or_else(|| rule.get("outboundTag"))
-                    .and_then(Value::as_str)
+                if let Some(target) = rule.get("outbound").and_then(Value::as_str)
                     && !tags.iter().any(|tag| tag == target)
                 {
                     return Err(ConfigError::Inconsistent(format!(
@@ -118,29 +113,6 @@ fn validate_json(core: CoreKind, value: &Value) -> Result<(), ConfigError> {
         }
     }
 
-    Ok(())
-}
-
-fn validate_yaml(body: &str) -> Result<(), ConfigError> {
-    let has = |needle: &str| {
-        body.lines()
-            .any(|line| line.trim_start().starts_with(needle))
-    };
-    if !has("proxies:") {
-        return Err(ConfigError::Inconsistent(
-            "mihomo config has no proxies".into(),
-        ));
-    }
-    if !has("rules:") {
-        return Err(ConfigError::Inconsistent(
-            "mihomo config has no rules".into(),
-        ));
-    }
-    if !has("mixed-port:") {
-        return Err(ConfigError::Inconsistent(
-            "mihomo config has no mixed-port".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -210,16 +182,5 @@ mod tests {
             .remove("experimental");
         let body = serde_json::to_string(&value).expect("json");
         assert!(validate(CoreKind::SingBox, Format::Json, &body).is_err());
-    }
-
-    #[test]
-    fn mihomo_yaml_needs_proxies_and_rules() {
-        assert!(validate(CoreKind::Mihomo, Format::Yaml, "mixed-port: 1\n").is_err());
-        validate(
-            CoreKind::Mihomo,
-            Format::Yaml,
-            "mixed-port: 10808\nproxies:\n  - name: proxy\nrules:\n  - MATCH,PROXY\n",
-        )
-        .expect("valid");
     }
 }

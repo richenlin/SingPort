@@ -19,7 +19,7 @@ pub const REDACTED: &str = "<redacted>";
 
 /// A credential that must never leak into logs, UI DTOs or crash reports.
 ///
-/// On disk the whole profile payload is encrypted (see `v2rayr-store::vault`),
+/// On disk the whole profile payload is encrypted (see `singport-store::vault`),
 /// so the plaintext only ever exists in memory. `Debug` and `Display` are
 /// deliberately redacting to make `tracing::info!("{profile:?}")` safe.
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -66,36 +66,28 @@ impl From<String> for Secret {
     }
 }
 
-/// Which proxy core runs a profile.
+/// Which proxy core runs a profile. The product runs sing-box only; the enum
+/// stays so stored payloads, IPC views and CLI arguments keep a stable shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CoreKind {
     #[default]
     SingBox,
-    Xray,
-    Mihomo,
 }
 
 impl CoreKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SingBox => "sing-box",
-            Self::Xray => "xray",
-            Self::Mihomo => "mihomo",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "sing-box" | "singbox" | "auto" => Some(Self::SingBox),
-            "xray" | "v2ray" => Some(Self::Xray),
-            "mihomo" | "clash" => Some(Self::Mihomo),
             _ => None,
         }
     }
-
-    /// Values accepted by `settings.core.preferred`.
-    pub const PREFERENCES: [&'static str; 3] = ["auto", "sing-box", "xray"];
 }
 
 impl fmt::Display for CoreKind {
@@ -161,14 +153,15 @@ impl VlessFlow {
     }
 }
 
-/// Shadowsocks cipher. Kept as a validated string because both cores gain and
-/// retire methods with every release; an enum with an `Other` arm forces an
+/// Shadowsocks cipher. Kept as a validated string because sing-box gains and
+/// retires methods with every release; an enum with an `Other` arm forces an
 /// application release just to accept a new cipher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SsMethod(String);
 
-/// Ciphers that both sing-box and Xray accept today.
+/// Ciphers sing-box accepts today (the `2022-blake3-*` AEAD family and the
+/// classics).
 const KNOWN_SS_METHODS: &[&str] = &[
     "aes-128-gcm",
     "aes-192-gcm",
@@ -200,8 +193,8 @@ impl SsMethod {
         KNOWN_SS_METHODS.contains(&self.0.as_str()) || self.0.starts_with("2022-")
     }
 
-    /// `2022-blake3-*` ciphers require sing-box/Xray 2022 support and a base64
-    /// pre-shared key rather than a passphrase.
+    /// `2022-blake3-*` ciphers require sing-box 2022 edition support and a
+    /// base64 pre-shared key rather than a passphrase.
     pub fn is_2022(&self) -> bool {
         self.0.starts_with("2022-")
     }
@@ -581,6 +574,10 @@ pub enum Protocol {
         id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flow: Option<VlessFlow>,
+        /// VLESS Encryption (`encryption=` on the link). Parsed so imports and
+        /// stored nodes stay visible, but sing-box rejects the field, so such
+        /// a node cannot be run any more — see the connect-time error in
+        /// `singport-app`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encryption: Option<String>,
     },
@@ -648,7 +645,9 @@ impl Protocol {
         }
     }
 
-    /// Protocols that only sing-box implements.
+    /// Protocols only sing-box implements. Kept for capability reporting; the
+    /// product now runs sing-box exclusively, so every runnable node is one of
+    /// these or one of the shared protocols below.
     pub fn requires_singbox(&self) -> bool {
         matches!(
             self,
@@ -722,7 +721,7 @@ impl Profile {
     }
 
     /// Minimal sanity check that does not need a kernel. Kernel specific
-    /// capability checks live in `v2rayr-config`.
+    /// capability checks live in `singport-config`.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.address.trim().is_empty() {
             return Err(DomainError::new(ErrorCode::MissingField).with_detail("address"));

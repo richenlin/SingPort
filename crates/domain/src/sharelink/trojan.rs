@@ -7,6 +7,21 @@ use crate::model::{Profile, Protocol, Secret};
 pub fn parse(link: &str) -> Result<Profile, DomainError> {
     let uri = Uri::split(link)?;
 
+    if uri.scheme == "trojan-go"
+        && uri.query.iter().any(|(key, value)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "encryption" | "plugin" | "plugin-opts"
+            ) && !value.is_empty()
+                && !value.eq_ignore_ascii_case("none")
+        })
+    {
+        return Err(super::invalid(
+            "trojan-go",
+            "unsupported encryption or plugin",
+        ));
+    }
+
     let password = uri
         .userinfo
         .as_deref()
@@ -62,6 +77,13 @@ mod tests {
     fn respects_security_none() {
         let profile = parse("trojan://pw@example.com:443?security=none#x").expect("parse");
         assert!(profile.tls.is_none());
+    }
+
+    #[test]
+    fn trojan_go_extensions_are_not_silently_discarded() {
+        for option in ["plugin=test", "encryption=ss%3Atest"] {
+            assert!(parse(&format!("trojan-go://pw@example.com:443?{option}")).is_err());
+        }
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub fn parse(link: &str) -> Result<Profile, DomainError> {
         .and_then(|userinfo| userinfo.split_once(':'))
         .ok_or_else(|| missing("username:password"))?;
 
+    if username.is_empty() || password.is_empty() {
+        return Err(missing("username:password"));
+    }
     let mut profile = Profile::new(
         remark_of(&uri, if quic { "naive+quic" } else { "naive" }),
         uri.host.clone(),
@@ -28,7 +31,8 @@ pub fn parse(link: &str) -> Result<Profile, DomainError> {
         }),
     );
 
-    let mut tls = tls_from(&uri, true).unwrap_or_default();
+    let mut tls =
+        tls_from(&uri, true).ok_or_else(|| super::invalid("security", "Naive requires TLS"))?;
     if tls.sni.is_none() {
         tls.sni = Some(uri.host.clone());
     }

@@ -1,4 +1,4 @@
-//! `socks://` and `socks5://` links.
+//! SOCKS4, `socks://` and `socks5://` links.
 //!
 //! v2rayN accepts both `socks://base64(user:pass)@host:port` and the legacy
 //! `socks://base64(user:pass@host:port)` form, and both are common in exported
@@ -35,7 +35,7 @@ pub fn parse(link: &str) -> Result<Profile, DomainError> {
 
     let (username, password) = match encoded_userinfo {
         Some(userinfo) => {
-            let decoded = if userinfo.contains(':') {
+            let decoded = if scheme == "socks4" || userinfo.contains(':') {
                 userinfo
             } else {
                 crate::base64::decode_str(&userinfo).unwrap_or(userinfo)
@@ -56,7 +56,10 @@ pub fn parse(link: &str) -> Result<Profile, DomainError> {
         .filter(|remark| !remark.is_empty())
         .unwrap_or_else(|| crate::model::derive_remark(&scheme, &host, port));
 
-    let profile = Profile::new(remark, host, port, Protocol::Socks { username, password });
+    let mut profile = Profile::new(remark, host, port, Protocol::Socks { username, password });
+    if scheme == "socks4" {
+        profile.extra = serde_json::json!({"socks_version":"4"});
+    }
     profile.validate()?;
     Ok(profile)
 }

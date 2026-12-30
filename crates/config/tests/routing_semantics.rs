@@ -1,7 +1,7 @@
 use serde_json::Value;
-use v2rayr_config::*;
-use v2rayr_domain::{CoreKind, Profile, Protocol};
-fn plan(core: CoreKind, policy: RoutingMode) -> SessionPlan {
+use singport_config::*;
+use singport_domain::{Profile, Protocol};
+fn plan(policy: RoutingMode) -> SessionPlan {
     SessionPlan {
         profile: Profile::new(
             "routing",
@@ -13,17 +13,13 @@ fn plan(core: CoreKind, policy: RoutingMode) -> SessionPlan {
                 encryption: None,
             },
         ),
-        core_override: Some(core),
         inbound: InboundPlan {
             listen: "127.0.0.1".into(),
             port: 19880,
-            http_port: if core == CoreKind::Xray {
-                Some(19881)
-            } else {
-                None
-            },
-            dokodemo: None,
+            forwards: Vec::new(),
             lan: None,
+            bridge: None,
+            probe: None,
         },
         api: ApiPlan {
             port: 19882,
@@ -45,92 +41,62 @@ fn plan(core: CoreKind, policy: RoutingMode) -> SessionPlan {
         mux: None,
         log_level: "warn".into(),
         block_ads: false,
+        lan_direct: true,
         data_dir: ".".into(),
     }
 }
 fn rule(value: &str, action: RuleAction) -> CustomRule {
     CustomRule {
+        applications: Vec::new(),
+        process_names: Vec::new(),
         kind: RuleKind::DomainSuffix,
         value: value.into(),
         action,
     }
 }
 #[test]
-fn json_emitters_batch_adjacent_domains_without_reordering_actions() {
-    for core in [CoreKind::Xray, CoreKind::SingBox] {
-        let config = emit(&plan(core, RoutingMode::Rule)).unwrap();
-        let json: Value = serde_json::from_str(&config.body).unwrap();
-        let xray = core == CoreKind::Xray;
-        let rules = json[if xray { "routing" } else { "route" }]["rules"]
-            .as_array()
-            .unwrap();
-        assert_eq!(rules.len(), 3);
-        let key = if xray { "domain" } else { "domain_suffix" };
-        assert_eq!(rules[1][key].as_array().unwrap().len(), 2);
-        assert_eq!(
-            rules[0][if xray { "outboundTag" } else { "outbound" }],
-            "direct"
-        );
-        assert_eq!(
-            rules[1][if xray { "outboundTag" } else { "outbound" }],
-            "proxy"
-        );
-        if xray {
-            assert_eq!(rules[2]["outboundTag"], "block");
-        } else {
-            assert_eq!(rules[2]["action"], "reject");
-        }
-    }
+fn json_emitter_batches_adjacent_domains_without_reordering_actions() {
+    let config = emit(&plan(RoutingMode::Rule)).unwrap();
+    let json: Value = serde_json::from_str(&config.body).unwrap();
+    let rules = json["route"]["rules"].as_array().unwrap();
+    // Fixed rules precede the custom rules: the localhost answer and two
+    // infrastructure exceptions (this plan does not sniff). The four custom
+    // rules batch into three objects.
+    let fixed = 3;
+    assert_eq!(rules.len(), fixed + 3);
+    let rules = &rules[fixed..];
+    assert_eq!(rules[1]["domain_suffix"].as_array().unwrap().len(), 2);
+    assert_eq!(rules[0]["outbound"], "direct");
+    assert_eq!(rules[1]["outbound"], "proxy");
+    assert_eq!(rules[2]["action"], "reject");
 }
 #[test]
-fn all_emitters_use_only_the_selected_policy_and_rule_defaults_direct() {
-    for core in [CoreKind::Xray, CoreKind::SingBox, CoreKind::Mihomo] {
-        for policy in [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct] {
-            let config = emit(&plan(core, policy)).unwrap();
-            if core == CoreKind::Mihomo {
-                assert!(
-                    config
-                        .body
-                        .trim_end()
-                        .ends_with(if policy == RoutingMode::Global {
-                            "MATCH,PROXY"
-                        } else {
-                            "MATCH,DIRECT"
-                        })
-                );
-                assert_eq!(
-                    config.body.contains("DOMAIN-SUFFIX,example.com,DIRECT"),
-                    policy == RoutingMode::Rule
-                );
-            } else {
-                let json: Value = serde_json::from_str(&config.body).unwrap();
-                let expected = if policy == RoutingMode::Global {
-                    "proxy"
-                } else {
-                    "direct"
-                };
-                let route = &json[if core == CoreKind::Xray {
-                    "routing"
-                } else {
-                    "route"
-                }];
-                if core == CoreKind::Xray {
-                    assert_eq!(json["outbounds"][0]["tag"], expected);
-                } else {
-                    assert_eq!(route["final"], expected);
-                }
-                assert_eq!(
-                    route["rules"].as_array().unwrap().is_empty(),
-                    policy != RoutingMode::Rule
-                );
-            }
-        }
+fn the_emitter_uses_only_the_selected_policy_and_rule_defaults_direct() {
+    for policy in [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct] {
+        let config = emit(&plan(policy)).unwrap();
+        let json: Value = serde_json::from_str(&config.body).unwrap();
+        let expected = if policy == RoutingMode::Global {
+            "proxy"
+        } else {
+            "direct"
+        };
+        let route = &json["route"];
+        assert_eq!(route["final"], expected);
+        // Custom rules run only in Rule mode; the infrastructure exceptions
+        // run wherever traffic can reach the node; the emitter answers
+        // localhost in every policy. Rule mode: localhost + 2 exceptions +
+        // 3 custom batches; Global: localhost + 2 exceptions; Direct: just
+        // the localhost answer.
+        let rule_count = 1
+            + usize::from(policy != RoutingMode::Direct) * 2
+            + usize::from(policy == RoutingMode::Rule) * 3;
+        assert_eq!(route["rules"].as_array().unwrap().len(), rule_count);
     }
 }
 
 #[test]
 fn explicit_rule_set_resources_have_no_implicit_action() {
-    let mut plan = plan(CoreKind::SingBox, RoutingMode::Rule);
+    let mut plan = plan(RoutingMode::Rule);
     plan.rule_sets = vec![RuleSetRef {
         tag: "geosite-cn".into(),
         path: "/tmp/geosite-cn.srs".into(),
@@ -146,47 +112,4 @@ fn explicit_rule_set_resources_have_no_implicit_action() {
             .iter()
             .all(|rule| rule["rule_set"].is_null())
     );
-}
-
-#[test]
-fn mihomo_preserves_ip_family_and_does_not_resolve_for_ip_matching() {
-    let mut plan = plan(CoreKind::Mihomo, RoutingMode::Rule);
-    plan.rules = vec![
-        CustomRule {
-            kind: RuleKind::IpCidr,
-            value: "2001:db8::/32".into(),
-            action: RuleAction::Block,
-        },
-        CustomRule {
-            kind: RuleKind::IpCidr,
-            value: "192.0.2.0/24".into(),
-            action: RuleAction::Direct,
-        },
-        CustomRule {
-            kind: RuleKind::GeoIp,
-            value: "cn".into(),
-            action: RuleAction::Direct,
-        },
-    ];
-    let config = emit(&plan).unwrap();
-    assert!(
-        config
-            .body
-            .contains("IP-CIDR6,2001:db8::/32,REJECT,no-resolve")
-    );
-    assert!(
-        config
-            .body
-            .contains("IP-CIDR,192.0.2.0/24,DIRECT,no-resolve")
-    );
-    assert!(config.body.contains("GEOIP,cn,DIRECT,no-resolve"));
-}
-
-#[test]
-fn mihomo_rejects_injected_targets_from_existing_records() {
-    let mut plan = plan(CoreKind::Mihomo, RoutingMode::Rule);
-    for value in ["x.com,REJECT", "x.com\rREJECT", "x.com\tREJECT"] {
-        plan.rules[0].value = value.into();
-        assert!(v2rayr_config::mihomo::emit(&plan).is_err());
-    }
 }

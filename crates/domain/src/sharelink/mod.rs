@@ -145,7 +145,7 @@ pub fn parse_share_link(input: &str) -> Result<Profile, DomainError> {
         "tuic" => tuic::parse(link),
         "wireguard" | "wg" => wireguard::parse(link),
         "anytls" => anytls::parse(link),
-        other if other == "naive" || other.starts_with("naive+") => naive::parse(link),
+        "naive" | "naive+https" | "naive+quic" => naive::parse(link),
         other => Err(DomainError::new(ErrorCode::UnsupportedScheme).with_detail(other)),
     }
 }
@@ -170,9 +170,12 @@ pub fn parse_share_links(text: &str) -> ImportOutcome {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        if line.starts_with("http://") || line.starts_with("https://") {
-            if !outcome.subscription_urls.iter().any(|url| url == line) {
-                outcome.subscription_urls.push(line.to_owned());
+        if let Some((scheme, rest)) = line.split_once("://").filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
+            let url = format!("{}://{rest}", scheme.to_ascii_lowercase());
+            if !outcome.subscription_urls.contains(&url) {
+                outcome.subscription_urls.push(url);
             }
             continue;
         }
@@ -262,9 +265,7 @@ pub(crate) fn transport_from(
             seed: uri.param(&["seed"]).map(str::to_owned),
         },
         "quic" => Transport::Quic {
-            security: crate::model::QuicSecurity::parse(
-                uri.param(&["quicSecurity", "security"]).unwrap_or("none"),
-            ),
+            security: quic_security(uri.param(&["quicSecurity"]).unwrap_or_default())?,
             key: crate::model::Secret::new(uri.param(&["key"]).unwrap_or_default()),
             header: uri.param(&["headerType"]).unwrap_or_default().to_owned(),
         },
@@ -351,6 +352,14 @@ fn missing(field: &str) -> DomainError {
     DomainError::new(ErrorCode::MissingField).with_detail(field)
 }
 
+fn quic_security(value: &str) -> Result<crate::model::QuicSecurity, DomainError> {
+    let security = crate::model::QuicSecurity::parse(value);
+    if !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case(security.as_str()) {
+        return Err(invalid("quicSecurity", "unsupported mode"));
+    }
+    Ok(security)
+}
+
 fn invalid(field: &str, value: &str) -> DomainError {
     DomainError::new(ErrorCode::InvalidValue).with_detail(format!("{field}={value}"))
 }
@@ -378,6 +387,20 @@ mod tests {
             profile
                 .validate()
                 .unwrap_or_else(|error| panic!("{link}: {error}"));
+        }
+    }
+
+    #[test]
+    fn http_scheme_case_does_not_change_import_kind_or_tokens() {
+        let input = "HtTpS://example.org/AbC?token=Case\nhttps://example.org/AbC?token=Case\nHTTP-proxy://proxy.example:80";
+        for text in [input.to_owned(), crate::base64::encode(input.as_bytes())] {
+            let result = parse_share_links(&text);
+            assert_eq!(
+                result.subscription_urls,
+                ["https://example.org/AbC?token=Case"]
+            );
+            assert_eq!(result.profiles.len(), 1);
+            assert!(result.failures.is_empty());
         }
     }
 

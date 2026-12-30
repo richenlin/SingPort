@@ -14,9 +14,12 @@ pub fn parse(link: &str) -> Result<Profile, DomainError> {
         .parse::<Uuid>()
         .map_err(|_| invalid("id", "not a uuid"))?;
 
-    // `none` is the classic value; Xray's VLESS Encryption (25.x) adds
-    // `mlkem768x25519plus.<mode>.<rtt>.<key>` and the older `x25519.` form.
-    // Anything else is a typo we would rather reject than pass to the kernel.
+    // `none` is the classic value. VLESS Encryption (a 25.x-era extension)
+    // adds `mlkem768x25519plus.<mode>.<rtt>.<key>` and the older `x25519.`
+    // form. It is parsed and stored so imports stay lossless, but sing-box
+    // rejects the field, so such a node can no longer be run (see the
+    // connect-time error in `singport-app`). Anything else is a typo we would
+    // rather reject than pass to the kernel.
     let encryption = match uri.param(&["encryption"]) {
         None => None,
         Some(value) if value.eq_ignore_ascii_case("none") => None,
@@ -50,7 +53,7 @@ pub fn parse(link: &str) -> Result<Profile, DomainError> {
     Ok(profile)
 }
 
-/// Xray's post-quantum VLESS encryption specs all start with one of these.
+/// Post-quantum VLESS encryption specs all start with one of these.
 fn is_vless_encryption(value: &str) -> bool {
     value.starts_with("mlkem768x25519plus.") || value.starts_with("x25519.")
 }

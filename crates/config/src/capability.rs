@@ -1,114 +1,25 @@
 //! Which kernel can run which node.
 //!
-//! The matrix is deliberately conservative: a kernel is only advertised for a
-//! combination we actually emit (and test). A node that no kernel supports is
-//! rejected with an explanation instead of producing a config the kernel will
-//! refuse at startup.
+//! sing-box is the only kernel, so "choosing" is really validation: a node the
+//! kernel cannot run is rejected with an explanation instead of producing a
+//! config the kernel will refuse at startup.
 
-use v2rayr_domain::{CoreKind, Profile, Protocol, Transport};
+use singport_domain::{CoreKind, Profile, Protocol, Transport};
 
 use crate::ConfigError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Capability {
-    pub core: CoreKind,
-    /// Human readable reasons for the parts it *cannot* do; empty when the core
-    /// handles everything.
-    pub limits: Vec<String>,
-}
-
-/// Protocol ids each kernel can serve, used for the UI badge and tests.
-pub fn capabilities() -> Vec<Capability> {
-    vec![
-        Capability {
-            core: CoreKind::SingBox,
-            limits: vec![
-                "no VLESS + xhttp/mKCP, use Xray".to_owned(),
-                "no naive outbound".to_owned(),
-            ],
-        },
-        Capability {
-            core: CoreKind::Xray,
-            limits: vec![
-                "no Hysteria2/TUIC/AnyTLS/WireGuard/naive".to_owned(),
-                "shadowsocks 2022 falls back to sing-box".to_owned(),
-            ],
-        },
-        Capability {
-            core: CoreKind::Mihomo,
-            limits: vec!["no custom JSON passthrough yet".to_owned()],
-        },
-    ]
-}
-
-pub fn supported(core: CoreKind, profile: &Profile) -> bool {
-    match core {
-        CoreKind::SingBox => singbox_supports(profile).is_ok(),
-        CoreKind::Xray => xray_supports(profile).is_ok(),
-        CoreKind::Mihomo => mihomo_supports(profile).is_ok(),
-    }
-}
-
-/// Pick the kernel for a node.
-///
-/// Order of decision:
-/// 1. an explicit override, if the kernel can actually run the node;
-/// 2. the protocol/transport rules from the design document;
-/// 3. sing-box as the safe default.
-pub fn choose_core(
-    profile: &Profile,
-    override_core: Option<CoreKind>,
-) -> Result<CoreKind, ConfigError> {
-    if let Some(core) = override_core {
-        return match core {
-            CoreKind::SingBox => singbox_supports(profile).map(|_| core),
-            CoreKind::Xray => xray_supports(profile).map(|_| core),
-            CoreKind::Mihomo => mihomo_supports(profile).map(|_| core),
-        };
-    }
-
-    if let Protocol::Vless { encryption, .. } = &profile.protocol {
-        // Post-quantum VLESS encryption is an Xray 25.x feature; sing-box does
-        // not understand the field and would fail at startup.
-        if encryption.is_some() {
-            return xray_supports(profile).map(|_| CoreKind::Xray);
-        }
-        if matches!(
-            profile.transport,
-            Transport::Xhttp { .. } | Transport::Mkcp { .. }
-        ) {
-            return xray_supports(profile).map(|_| CoreKind::Xray);
-        }
-    }
-
+/// Pick the kernel for a node. Every supported node runs on sing-box; the
+/// error names the reason a node cannot be run at all.
+pub fn choose_core(profile: &Profile) -> Result<CoreKind, ConfigError> {
     match &profile.protocol {
-        Protocol::Hysteria2 { .. } | Protocol::Tuic(_) | Protocol::AnyTls(_) => {
-            return singbox_supports(profile).map(|_| CoreKind::SingBox);
-        }
-        Protocol::Shadowsocks { method, .. } if method.is_2022() => {
-            return singbox_supports(profile).map(|_| CoreKind::SingBox);
-        }
-        Protocol::Naive(_) => {
-            return Err(ConfigError::NoCapableKernel(
-                "naive has no supported kernel yet".to_owned(),
-            ));
-        }
-        Protocol::Chain(_) => {
-            return Err(ConfigError::NoCapableKernel(
-                "proxy chains are not implemented".to_owned(),
-            ));
-        }
-        Protocol::Custom { .. } => {
-            return Err(ConfigError::NoCapableKernel(
-                "custom protocol payloads need an explicit kernel".to_owned(),
-            ));
-        }
-        _ => {}
+        Protocol::Chain(_) => Err(ConfigError::NoCapableKernel(
+            "proxy chains are not implemented".to_owned(),
+        )),
+        Protocol::Custom { .. } => Err(ConfigError::NoCapableKernel(
+            "custom protocol payloads need an explicit kernel".to_owned(),
+        )),
+        _ => singbox_supports(profile).map(|_| CoreKind::SingBox),
     }
-
-    singbox_supports(profile)
-        .map(|_| CoreKind::SingBox)
-        .or_else(|_| xray_supports(profile).map(|_| CoreKind::Xray))
 }
 
 fn singbox_supports(profile: &Profile) -> Result<(), ConfigError> {
@@ -123,9 +34,19 @@ fn singbox_supports(profile: &Profile) -> Result<(), ConfigError> {
         ..
     } = &profile.protocol
     {
-        return fail("VLESS encryption needs Xray".to_owned());
+        // VLESS Encryption (a 25.x-era extension) is a field sing-box does not
+        // understand; it would fail at startup.
+        return fail("VLESS Encryption 只有已移除的 Xray 内核支持".to_owned());
     }
     match &profile.protocol {
+        Protocol::Socks {
+            password: Some(password),
+            ..
+        } if !password.is_empty()
+            && matches!(profile.extra["socks_version"].as_str(), Some("4" | "4a")) =>
+        {
+            return fail("SOCKS4 只支持用户 ID，不支持密码认证。请检查链接或使用 SOCKS5。".into());
+        }
         Protocol::Vmess { .. }
         | Protocol::Vless { .. }
         | Protocol::Trojan { .. }
@@ -136,7 +57,22 @@ fn singbox_supports(profile: &Profile) -> Result<(), ConfigError> {
         | Protocol::Tuic(_)
         | Protocol::AnyTls(_)
         | Protocol::WireGuard(_) => {}
-        Protocol::Naive(_) => return fail("sing-box has no naive outbound".to_owned()),
+        Protocol::Naive(auth) => {
+            let Some(tls) = &profile.tls else {
+                return fail("Naive 需要 TLS。".into());
+            };
+            if auth.username.is_empty() || auth.password.is_empty() {
+                return fail("Naive 需要用户名和密码。".into());
+            }
+            if !matches!(profile.transport, Transport::Raw)
+                || tls.insecure
+                || !tls.alpn.is_empty()
+                || tls.fingerprint.is_some()
+                || tls.reality.is_some()
+            {
+                return fail("Naive 使用内置 HTTPS 或 QUIC，不能跳过证书校验或指定额外传输、ALPN、uTLS、REALITY。".into());
+            }
+        }
         Protocol::Chain(_) => return fail("chains are not supported".to_owned()),
         Protocol::Custom { .. } => return fail("custom JSON is not supported".to_owned()),
     }
@@ -146,7 +82,43 @@ fn singbox_supports(profile: &Profile) -> Result<(), ConfigError> {
         | Transport::Grpc { .. }
         | Transport::HttpUpgrade { .. } => {}
         Transport::Http { .. } => {}
-        Transport::Xhttp { .. } | Transport::Mkcp { .. } | Transport::Quic { .. } => {
+        Transport::Quic {
+            security,
+            key,
+            header,
+        } => {
+            if !matches!(
+                profile.protocol,
+                Protocol::Vmess { .. } | Protocol::Vless { .. } | Protocol::Trojan { .. }
+            ) {
+                return fail("QUIC 传输仅适用于 VMess、VLESS 和 Trojan 节点。".into());
+            }
+            if *security != singport_domain::QuicSecurity::None
+                || !key.is_empty()
+                || !(header.is_empty() || header.eq_ignore_ascii_case("none"))
+            {
+                return fail("该 QUIC 节点配置了额外加密、密钥或伪装头。请选择不带这些参数的标准 QUIC + TLS 节点。".into());
+            }
+            let Some(tls) = &profile.tls else {
+                return fail("QUIC 传输需要 TLS。请更新订阅或选择服务端已启用 TLS 的节点。".into());
+            };
+            // Old VMess JSON imports sometimes stored QUIC security as SNI and lost the key.
+            if matches!(profile.protocol, Protocol::Vmess { .. })
+                && tls.sni.as_deref().is_some_and(|name| {
+                    singport_domain::QuicSecurity::parse(name)
+                        != singport_domain::QuicSecurity::None
+                })
+            {
+                return fail(
+                    "旧版导入的 VMess 节点可能缺少 QUIC 参数。请更新订阅或重新导入原始链接。"
+                        .into(),
+                );
+            }
+            if tls.reality.is_some() {
+                return fail("QUIC 传输不支持 REALITY，请选择标准 TLS 节点。".into());
+            }
+        }
+        Transport::Xhttp { .. } | Transport::Mkcp { .. } => {
             return fail(format!(
                 "sing-box has no {} transport",
                 profile.transport.kind()
@@ -161,86 +133,10 @@ fn singbox_supports(profile: &Profile) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn xray_supports(profile: &Profile) -> Result<(), ConfigError> {
-    let fail = |reason: String| {
-        Err(ConfigError::Unsupported {
-            core: "xray",
-            reason,
-        })
-    };
-    match &profile.protocol {
-        Protocol::Vmess { .. } | Protocol::Vless { .. } | Protocol::Trojan { .. } => {}
-        Protocol::Shadowsocks { method, .. } => {
-            if method.is_2022() {
-                return fail("shadowsocks 2022 needs sing-box".to_owned());
-            }
-            if !method.is_known() {
-                return fail(format!("unknown shadowsocks method {}", method.as_str()));
-            }
-        }
-        Protocol::Socks { .. } | Protocol::Http { .. } => {}
-        _ => {
-            return fail(format!("xray has no {} outbound", profile.protocol.kind()));
-        }
-    }
-    match &profile.transport {
-        Transport::Raw
-        | Transport::Ws { .. }
-        | Transport::Grpc { .. }
-        | Transport::HttpUpgrade { .. }
-        | Transport::Http { .. }
-        | Transport::Xhttp { .. }
-        | Transport::Mkcp { .. }
-        | Transport::Quic { .. } => {}
-    }
-    if let Protocol::Shadowsocks { .. } = &profile.protocol
-        && !matches!(profile.transport, Transport::Raw)
-    {
-        return fail("shadowsocks only supports the raw transport".to_owned());
-    }
-    Ok(())
-}
-
-fn mihomo_supports(profile: &Profile) -> Result<(), ConfigError> {
-    let fail = |reason: String| {
-        Err(ConfigError::Unsupported {
-            core: "mihomo",
-            reason,
-        })
-    };
-    match &profile.protocol {
-        Protocol::Trojan { .. } | Protocol::Vmess { .. } | Protocol::Vless { .. } => {}
-        Protocol::Shadowsocks { method, .. } => {
-            if method.is_2022() {
-                return fail("shadowsocks 2022 needs sing-box".to_owned());
-            }
-        }
-        Protocol::Hysteria2 { obfs, .. } => {
-            if profile.extra.get("pinned_cert_sha256").is_some() {
-                return fail("当前无法校验 Hysteria2 链接中的 pinSHA256 证书指纹".into());
-            }
-            if obfs
-                .as_ref()
-                .is_some_and(|obfs| obfs.kind == v2rayr_domain::ObfsKind::Gecko)
-            {
-                return fail("Hysteria2 Gecko 混淆需要 sing-box".into());
-            }
-        }
-        Protocol::Tuic(_) => {}
-        _ => {
-            return fail(format!(
-                "mihomo has no {} outbound in this build",
-                profile.protocol.kind()
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use v2rayr_domain::{Protocol, RealityOptions, Secret, TlsOptions};
+    use singport_domain::{Protocol, RealityOptions, Secret, TlsOptions};
 
     fn profile(protocol: Protocol, transport: Transport) -> Profile {
         Profile::new("node", "example.com", 443, protocol).with_transport(transport)
@@ -255,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn vless_encryption_is_routed_to_xray() {
+    fn vless_encryption_cannot_be_run_any_more() {
         let node = profile(
             Protocol::Vless {
                 id: uuid::Uuid::nil(),
@@ -264,12 +160,26 @@ mod tests {
             },
             Transport::Raw,
         );
-        assert_eq!(choose_core(&node, None).expect("core"), CoreKind::Xray);
-        assert!(!supported(CoreKind::SingBox, &node));
+        let error = choose_core(&node).expect_err("no kernel runs this node");
+        assert!(matches!(error, ConfigError::Unsupported { .. }));
+        assert!(error.to_string().contains("VLESS Encryption"));
     }
 
     #[test]
-    fn vless_xhttp_is_routed_to_xray() {
+    fn vless_mkcp_is_rejected_with_a_named_transport() {
+        let node = profile(
+            vless(),
+            Transport::Mkcp {
+                header: singport_domain::MkcpHeader::None,
+                seed: None,
+            },
+        );
+        let error = choose_core(&node).expect_err("sing-box has no mkcp");
+        assert!(error.to_string().contains("mkcp"), "{error}");
+    }
+
+    #[test]
+    fn vless_xhttp_is_rejected_with_a_named_transport() {
         let node = profile(
             vless(),
             Transport::Xhttp {
@@ -279,11 +189,12 @@ mod tests {
                 extra: serde_json::Value::Null,
             },
         );
-        assert_eq!(choose_core(&node, None).expect("core"), CoreKind::Xray);
+        let error = choose_core(&node).expect_err("sing-box has no xhttp");
+        assert!(error.to_string().contains("xhttp"), "{error}");
     }
 
     #[test]
-    fn vless_ws_stays_on_singbox() {
+    fn vless_ws_is_supported() {
         let node = profile(
             vless(),
             Transport::Ws {
@@ -292,11 +203,11 @@ mod tests {
                 early_data: None,
             },
         );
-        assert_eq!(choose_core(&node, None).expect("core"), CoreKind::SingBox);
+        assert_eq!(choose_core(&node).expect("core"), CoreKind::SingBox);
     }
 
     #[test]
-    fn hysteria2_and_tuic_go_to_singbox() {
+    fn hysteria2_is_supported() {
         let hy2 = profile(
             Protocol::Hysteria2 {
                 password: Secret::new("pw"),
@@ -307,53 +218,24 @@ mod tests {
             },
             Transport::Raw,
         );
-        assert_eq!(choose_core(&hy2, None).expect("core"), CoreKind::SingBox);
+        assert_eq!(choose_core(&hy2).expect("core"), CoreKind::SingBox);
     }
 
     #[test]
-    fn an_override_wins_when_the_kernel_can_run_it() {
+    fn naive_requires_verified_tls() {
         let node = profile(
-            Protocol::Trojan {
-                password: Secret::new("pw"),
-            },
-            Transport::Raw,
-        );
-        assert_eq!(
-            choose_core(&node, Some(CoreKind::Xray)).expect("core"),
-            CoreKind::Xray
-        );
-    }
-
-    #[test]
-    fn an_impossible_override_is_rejected_not_ignored() {
-        let node = profile(
-            Protocol::Hysteria2 {
-                password: Secret::new("pw"),
-                obfs: None,
-                up_mbps: None,
-                down_mbps: None,
-                ports: None,
-            },
-            Transport::Raw,
-        );
-        let error = choose_core(&node, Some(CoreKind::Xray)).expect_err("must fail");
-        assert!(matches!(error, ConfigError::Unsupported { .. }));
-    }
-
-    #[test]
-    fn naive_is_reported_instead_of_silently_misconfigured() {
-        let node = profile(
-            Protocol::Naive(v2rayr_domain::Naive {
+            Protocol::Naive(singport_domain::Naive {
                 username: "u".into(),
                 password: Secret::new("p"),
                 quic: false,
             }),
             Transport::Raw,
         );
-        assert!(matches!(
-            choose_core(&node, None),
-            Err(ConfigError::NoCapableKernel(_))
-        ));
+        assert!(choose_core(&node).is_err());
+        let mut node = node.with_tls(TlsOptions::default());
+        assert_eq!(choose_core(&node).unwrap(), CoreKind::SingBox);
+        node.tls.as_mut().unwrap().insecure = true;
+        assert!(choose_core(&node).is_err());
     }
 
     #[test]
@@ -367,6 +249,6 @@ mod tests {
             }),
             ..TlsOptions::default()
         });
-        assert!(supported(CoreKind::SingBox, &node));
+        assert_eq!(choose_core(&node).expect("core"), CoreKind::SingBox);
     }
 }

@@ -1,6 +1,6 @@
 [package]
-name = "v2rayr-domain"
-description = "v2rayR domain model: typed profiles, share-link parsing, subscription payloads"
+name = "singport-domain"
+description = "Singport domain model: typed profiles, share-link parsing, subscription payloads"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

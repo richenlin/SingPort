@@ -4,9 +4,7 @@
 //! (`fakeip`, extra inbounds) stays absent so the kernel uses its own defaults.
 
 use serde_json::{Map, Value, json};
-use v2rayr_domain::{
-    CoreKind, Hysteria2Obfs, Profile, Protocol, QuicSecurity, TlsOptions, Transport, VmessSecurity,
-};
+use singport_domain::{CoreKind, Hysteria2Obfs, Protocol, TlsOptions, Transport, VmessSecurity};
 
 use crate::capability::choose_core;
 use crate::plan::{RoutingMode, RuleAction, RuleSetKind, SessionPlan};
@@ -14,41 +12,29 @@ use crate::{ConfigError, EmittedConfig, Format};
 
 pub const PROXY_TAG: &str = "proxy";
 
-pub fn emit(plan: &SessionPlan) -> Result<EmittedConfig, ConfigError> {
-    emit_with_ingress(plan, None, None)
+fn probe_inbound(port: u16, password: &str) -> Value {
+    json!({"type":"mixed","tag":"probe-in","users":[{"username":"probe","password":password}],"listen":"127.0.0.1","listen_port":port})
 }
 
-pub(crate) fn emit_with_ingress(
-    plan: &SessionPlan,
-    application_inbound: Option<Value>,
-    application_rules: Option<Vec<Value>>,
-) -> Result<EmittedConfig, ConfigError> {
-    if choose_core(&plan.profile, Some(CoreKind::SingBox)).is_err() {
-        return Err(ConfigError::Unsupported {
-            core: "sing-box",
-            reason: describe_unsupported(&plan.profile),
-        });
+/// Fetch the initial PAC via the selected outbound before opening user
+/// listeners. No LAN, forwarding, API, shared cache or OS takeover here.
+pub fn pac_bootstrap(plan: &SessionPlan, port: u16, password: &str) -> Result<String, ConfigError> {
+    choose_core(&plan.profile)?;
+    let mut root = json!({
+        "log": {"level":"error"},
+        "inbounds": [probe_inbound(port, password)],
+        "dns": {"servers": [{"tag": "dns-local", "type": "local"}]},
+        "route": {"default_domain_resolver": "dns-local", "final": PROXY_TAG}
+    });
+    if let Some(endpoints) = wireguard_endpoints(plan)? {
+        root["endpoints"] = endpoints;
+    } else {
+        root["outbounds"] = json!([proxy_outbound(plan)?]);
     }
+    Ok(root.to_string())
+}
 
-    let mut root = Map::new();
-    root.insert(
-        "log".into(),
-        json!({"level": log_level(&plan.log_level), "timestamp": true}),
-    );
-    root.insert("dns".into(), dns(plan)?);
-
-    let mut inbounds = vec![mixed_inbound(plan)];
-    if let Some(lan) = &plan.inbound.lan {
-        inbounds.push(
-            json!({"type":"mixed","tag":"lan-in","listen":lan.address,"listen_port":lan.http_port,
-            "users":[{"username":crate::LAN_USERNAME,"password":lan.password}]}),
-        );
-    }
-    if let Some(tun) = &plan.tun {
-        inbounds.push(tun_inbound(tun));
-    }
-    inbounds.extend(application_inbound);
-    root.insert("inbounds".into(), Value::Array(inbounds));
+fn wireguard_endpoints(plan: &SessionPlan) -> Result<Option<Value>, ConfigError> {
     if let Protocol::WireGuard(wg) = &plan.profile.protocol {
         if wg.local_address.is_empty() {
             return Err(ConfigError::Inconsistent(
@@ -72,13 +58,56 @@ pub(crate) fn emit_with_ingress(
             })?;
             peer["reserved"] = json!(bytes);
         }
-        root.insert(
-            "endpoints".into(),
-            json!([{
-                "type": "wireguard", "tag": PROXY_TAG, "system": false, "address": wg.local_address,
-                "private_key": wg.private_key.expose(), "mtu": wg.mtu, "peers": [peer]
-            }]),
+        return Ok(Some(json!([{
+            "type": "wireguard", "tag": PROXY_TAG, "system": false, "address": wg.local_address,
+            "private_key": wg.private_key.expose(), "mtu": wg.mtu, "peers": [peer]
+        }])));
+    }
+    Ok(None)
+}
+
+pub fn emit(plan: &SessionPlan) -> Result<EmittedConfig, ConfigError> {
+    choose_core(&plan.profile)?;
+
+    let mut root = Map::new();
+    root.insert(
+        "log".into(),
+        json!({"level": log_level(&plan.log_level), "timestamp": true}),
+    );
+    root.insert("dns".into(), dns(plan)?);
+
+    let mut inbounds = vec![mixed_inbound(plan)];
+    if let Some(lan) = &plan.inbound.lan {
+        inbounds.push(
+            json!({"type":"mixed","tag":"lan-in","listen":lan.address,"listen_port":lan.http_port,
+            "users":[{"username":crate::LAN_USERNAME,"password":lan.password}]}),
         );
+    }
+    for rule in &plan.inbound.forwards {
+        inbounds.push(json!({
+            "type": "direct", "tag": format!("forward-{}", rule.listen_port),
+            "listen": "127.0.0.1", "listen_port": rule.listen_port,
+            "override_address": rule.address.trim(), "override_port": rule.target_port,
+        }));
+    }
+    if let Some((port, password)) = &plan.inbound.bridge {
+        inbounds.push(json!({
+            "type":"socks", "tag":"tun-bridge-in", "listen":"127.0.0.1", "listen_port":port,
+            "users":[{"username":"tun","password":password}]
+        }));
+    }
+    // Loopback only, and unreachable by user traffic: the route below sends
+    // everything that enters here to the node, which is what makes the
+    // post-connect probe an honest measurement of the node.
+    if let Some((port, password)) = &plan.inbound.probe {
+        inbounds.push(probe_inbound(*port, password));
+    }
+    if let Some(tun) = &plan.tun {
+        inbounds.push(tun_inbound(tun));
+    }
+    root.insert("inbounds".into(), Value::Array(inbounds));
+    if let Some(endpoints) = wireguard_endpoints(plan)? {
+        root.insert("endpoints".into(), endpoints);
         root.insert(
             "outbounds".into(),
             json!([{"type":"direct","tag":"direct"}]),
@@ -86,7 +115,7 @@ pub(crate) fn emit_with_ingress(
     } else {
         root.insert("outbounds".into(), outbounds(plan)?);
     }
-    root.insert("route".into(), route(plan, application_rules));
+    root.insert("route".into(), route(plan));
     root.insert(
         "experimental".into(),
         json!({
@@ -107,14 +136,6 @@ pub(crate) fn emit_with_ingress(
         emitted = emitted.with_note("规则模式按有序路由计划匹配，未命中直连");
     }
     Ok(emitted)
-}
-
-fn describe_unsupported(profile: &Profile) -> String {
-    format!(
-        "{} over {} is not supported",
-        profile.protocol.kind(),
-        profile.transport.kind()
-    )
 }
 
 fn log_level(level: &str) -> &str {
@@ -155,7 +176,15 @@ fn tun_inbound(tun: &crate::plan::TunPlan) -> Value {
 }
 
 fn dns(plan: &SessionPlan) -> Result<Value, ConfigError> {
-    let mut servers = vec![json!({"tag": "dns-local", "type": "local"})];
+    // Windows ships no active `localhost` entry in its hosts file, so the
+    // system resolver answers NXDOMAIN and a direct `localhost` connection
+    // through the proxy fails. `dns-hosts` answers that one name; the route
+    // resolves it before anything else, because outbounds name `dns-local`
+    // as their resolver directly and DNS rules are never consulted.
+    let mut servers = vec![
+        json!({"tag": "dns-hosts", "type": "hosts", "predefined": {"localhost": ["127.0.0.1", "::1"]}}),
+        json!({"tag": "dns-local", "type": "local"}),
+    ];
     let addresses: Vec<&str> = if plan.dns.servers.is_empty() {
         vec!["https://1.1.1.1/dns-query"]
     } else {
@@ -267,7 +296,13 @@ fn proxy_outbound(plan: &SessionPlan) -> Result<Value, ConfigError> {
         }
         Protocol::Socks { username, password } => {
             outbound.insert("type".into(), json!("socks"));
-            if let (Some(username), Some(password)) = (username, password) {
+            let version = profile.extra["socks_version"].as_str().unwrap_or("5");
+            outbound.insert("version".into(), json!(version));
+            if matches!(version, "4" | "4a") {
+                if let Some(user) = username {
+                    outbound.insert("username".into(), json!(user));
+                }
+            } else if let (Some(username), Some(password)) = (username, password) {
                 outbound.insert("username".into(), json!(username));
                 outbound.insert("password".into(), json!(password.expose()));
             }
@@ -325,22 +360,50 @@ fn proxy_outbound(plan: &SessionPlan) -> Result<Value, ConfigError> {
             );
             outbound.insert("udp_relay_mode".into(), json!(tuic.udp_relay_mode));
         }
-        Protocol::WireGuard(_) => unreachable!("WireGuard is emitted as an endpoint"),
+        Protocol::WireGuard(_) => {
+            return Err(ConfigError::Inconsistent(
+                "WireGuard requires an endpoint".into(),
+            ));
+        }
         Protocol::AnyTls(anytls) => {
             outbound.insert("type".into(), json!("anytls"));
             outbound.insert("password".into(), json!(anytls.password.expose()));
         }
-        // Rejected by `choose_core` before we get here.
-        Protocol::Naive(_) | Protocol::Chain(_) | Protocol::Custom { .. } => {}
+        Protocol::Naive(auth) => {
+            outbound.insert("type".into(), json!("naive"));
+            outbound.insert("username".into(), json!(auth.username));
+            outbound.insert("password".into(), json!(auth.password.expose()));
+            outbound.insert("quic".into(), json!(auth.quic));
+        }
+        Protocol::Chain(_) | Protocol::Custom { .. } => {}
     }
 
     if let Some(tls_options) = profile.tls.as_ref() {
-        outbound.insert("tls".into(), tls(tls_options, &profile.address));
+        let mut options = tls(tls_options, &profile.address);
+        // Older VMess imports used the QUIC security placeholder as the TLS host.
+        if matches!(profile.protocol, Protocol::Vmess { .. })
+            && matches!(profile.transport, Transport::Quic { .. })
+            && tls_options
+                .sni
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("none"))
+        {
+            options["server_name"] = json!(profile.address);
+        }
+        outbound.insert("tls".into(), options);
     }
     if let Some(transport) = transport(&profile.transport) {
         outbound.insert("transport".into(), transport);
     }
-    if let Some(mux) = plan.mux.as_ref().filter(|mux| mux.enabled) {
+    if let Some(mux) = plan.mux.as_ref().filter(|mux| mux.enabled)
+        && matches!(
+            profile.protocol,
+            Protocol::Vless { flow: None, .. }
+                | Protocol::Vmess { .. }
+                | Protocol::Trojan { .. }
+                | Protocol::Shadowsocks { .. }
+        )
+    {
         let mut multiplex = Map::new();
         multiplex.insert("enabled".into(), json!(true));
         multiplex.insert(
@@ -356,7 +419,7 @@ fn proxy_outbound(plan: &SessionPlan) -> Result<Value, ConfigError> {
         }
         outbound.insert("multiplex".into(), Value::Object(multiplex));
     }
-    if plan.tcp_fast_open {
+    if plan.tcp_fast_open && !matches!(profile.protocol, Protocol::AnyTls(_) | Protocol::Naive(_)) {
         outbound.insert("tcp_fast_open".into(), json!(true));
     }
     Ok(Value::Object(outbound))
@@ -459,45 +522,72 @@ fn transport(transport: &Transport) -> Option<Value> {
             }
             Value::Object(value)
         }
-        Transport::Quic { .. } => {
-            // sing-box has no QUIC transport; `choose_core` rejects it, but be
-            // defensive so a future caller cannot silently emit nonsense.
-            return None;
-        }
+        Transport::Quic { .. } => json!({"type":"quic"}),
         Transport::Xhttp { .. } | Transport::Mkcp { .. } => return None,
     };
     Some(value)
 }
 
-fn route(plan: &SessionPlan, application_rules: Option<Vec<Value>>) -> Value {
+fn route(plan: &SessionPlan) -> Value {
     let final_tag = match plan.policy {
         RoutingMode::Global => PROXY_TAG,
         _ => "direct",
     };
 
     let mut rules = Vec::new();
+    // The gateway has already applied exclusions and business rules. Never
+    // reclassify this traffic using the helper's process identity.
+    if plan.inbound.bridge.is_some() {
+        rules.push(json!({"inbound":["tun-bridge-in"], "outbound":PROXY_TAG}));
+    }
+    // Match only the dedicated listener. Explicit overrides must work even
+    // for private destinations or when the session uses a different policy.
+    for rule in &plan.inbound.forwards {
+        use singport_domain::forwarding::ForwardPolicy;
+        let outbound = match rule.policy {
+            ForwardPolicy::Follow => continue,
+            ForwardPolicy::Proxy => PROXY_TAG,
+            ForwardPolicy::Direct => "direct",
+        };
+        rules
+            .push(json!({"inbound":[format!("forward-{}", rule.listen_port)],"outbound":outbound}));
+    }
     if plan.sniffing {
         rules.push(json!({"action": "sniff"}));
     }
-
+    // Only authenticated health checks use this route, even for a private probe URL.
+    if plan.inbound.probe.is_some() {
+        rules.push(json!({"inbound": ["probe-in"], "outbound": PROXY_TAG}));
+    }
+    // Answer `localhost` from the kernel's own table, in every policy, so the
+    // result is an IP the exceptions below can act on. Verified against
+    // sing-box 1.14: a DNS rule alone is skipped when the outbound resolves
+    // through `dns-local` directly.
+    rules.push(json!({"domain_suffix": ["localhost"], "action": "resolve", "server": "dns-hosts"}));
+    // Infrastructure exceptions come first in every policy that can send
+    // traffic to the node. Ahead of custom rules on purpose: a user rule
+    // cannot send these ranges through the node unless "LAN direct" is off.
+    for (cidrs, outbound) in plan.infrastructure_rules() {
+        rules.push(json!({"ip_cidr": cidrs, "outbound": outbound}));
+    }
     if plan.policy == RoutingMode::Rule {
-        let custom = application_rules.unwrap_or_else(|| {
-            crate::routing::batches(&plan.rules)
-                .into_iter()
-                .filter_map(|batch| {
-                    let mut value = custom_rule(&batch[0])?;
-                    if batch.len() > 1 {
-                        let key = if batch[0].kind == crate::RuleKind::Domain {
-                            "domain"
-                        } else {
-                            "domain_suffix"
-                        };
-                        value[key] = json!(batch.iter().map(|r| &r.value).collect::<Vec<_>>());
-                    }
-                    Some(value)
-                })
-                .collect()
-        });
+        let custom = crate::routing::batches(&plan.rules)
+            .into_iter()
+            .flat_map(|batch| {
+                let mut values = custom_rule_values(&batch[0]);
+                if batch.len() > 1
+                    && let Some(value) = values.first_mut()
+                {
+                    let key = if batch[0].kind == crate::RuleKind::Domain {
+                        "domain"
+                    } else {
+                        "domain_suffix"
+                    };
+                    value[key] = json!(batch.iter().map(|r| &r.value).collect::<Vec<_>>());
+                }
+                values
+            })
+            .collect::<Vec<_>>();
         let custom_start = rules.len();
         for rule_set in &plan.rule_sets {
             match rule_set.kind {
@@ -539,52 +629,72 @@ fn route(plan: &SessionPlan, application_rules: Option<Vec<Value>>) -> Value {
     }
     route.insert("final".into(), json!(final_tag));
     route.insert("default_domain_resolver".into(), json!("dns-local"));
-    route.insert("auto_detect_interface".into(), json!(true));
+    // On Windows pinning WireGuard UDP to the default physical adapter
+    // prevents the handshake from reaching peers on the loopback adapter.
+    let host = &plan.profile.address;
+    let loopback_peer = cfg!(windows)
+        && matches!(plan.profile.protocol, Protocol::WireGuard(_))
+        && (host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()));
+    route.insert("auto_detect_interface".into(), json!(!loopback_peer));
     Value::Object(route)
 }
 
-pub(crate) fn custom_rule(rule: &crate::plan::CustomRule) -> Option<Value> {
+/// One stored rule becomes one or two kernel route rules. Path matchers and
+/// name matchers are different fields in sing-box, and fields of one rule are
+/// AND-ed, so an "or" across both kinds needs one rule per field with the same
+/// target and action. Names come first when both are present.
+pub(crate) fn custom_rule_values(rule: &crate::plan::CustomRule) -> Vec<Value> {
     let outbound = match rule.action {
         RuleAction::Proxy => PROXY_TAG,
         RuleAction::Direct => "direct",
         RuleAction::Block => "block",
     };
-    let mut value = Map::new();
-    match rule.kind {
-        crate::plan::RuleKind::Domain => {
-            value.insert("domain".into(), json!([rule.value]));
-        }
-        crate::plan::RuleKind::DomainSuffix => {
-            value.insert("domain_suffix".into(), json!([rule.value]));
-        }
-        crate::plan::RuleKind::IpCidr => {
-            value.insert("ip_cidr".into(), json!([rule.value]));
-        }
-        crate::plan::RuleKind::Process => {
-            value.insert("process_name".into(), json!([rule.value]));
-        }
-        crate::plan::RuleKind::GeoIp | crate::plan::RuleKind::GeoSite => {
-            // Geo databases are rule sets in sing-box 1.11+; the value is the
-            // rule set tag shipped next to the app.
-            value.insert("rule_set".into(), json!([rule.value]));
+    let mut base = Map::new();
+    // `*` with an application limit is "any destination": the application
+    // condition is the whole condition, and a bare domain of `*` would match
+    // nothing.
+    if !rule.matches_any_destination() {
+        match rule.kind {
+            crate::plan::RuleKind::Domain => {
+                base.insert("domain".into(), json!([rule.value]));
+            }
+            crate::plan::RuleKind::DomainSuffix => {
+                base.insert("domain_suffix".into(), json!([rule.value]));
+            }
+            crate::plan::RuleKind::IpCidr => {
+                base.insert("ip_cidr".into(), json!([rule.value]));
+            }
+            // The retired process rule kind is never emitted; name matching is
+            // expressed through application matchers now.
+            crate::plan::RuleKind::Process => return Vec::new(),
+            crate::plan::RuleKind::GeoIp | crate::plan::RuleKind::GeoSite => {
+                // Geo databases are rule sets in sing-box 1.11+; the value is the
+                // rule set tag shipped next to the app.
+                base.insert("rule_set".into(), json!([rule.value]));
+            }
         }
     }
     if outbound == "block" {
-        value.insert("action".into(), json!("reject"));
+        base.insert("action".into(), json!("reject"));
     } else {
-        value.insert("outbound".into(), json!(outbound));
+        base.insert("outbound".into(), json!(outbound));
     }
-    Some(Value::Object(value))
-}
-
-/// Unused today but kept because the emitter will need it once QUIC transport
-/// support lands on sing-box.
-#[allow(dead_code)]
-fn quic_security_name(security: QuicSecurity) -> &'static str {
-    match security {
-        QuicSecurity::None => "none",
-        QuicSecurity::Aes128Gcm => "aes-128-gcm",
-        QuicSecurity::Chacha20Poly1305 => "chacha20-poly1305",
+    let with = |field: &str, values: &[String]| {
+        let mut value = base.clone();
+        value.insert(field.into(), json!(values));
+        Value::Object(value)
+    };
+    match (rule.applications.is_empty(), rule.process_names.is_empty()) {
+        (true, true) => vec![Value::Object(base)],
+        (false, true) => vec![with("process_path", &rule.applications)],
+        (true, false) => vec![with("process_name", &rule.process_names)],
+        (false, false) => vec![
+            with("process_name", &rule.process_names),
+            with("process_path", &rule.applications),
+        ],
     }
 }
 
@@ -595,21 +705,22 @@ fn obfs_name(obfs: &Hysteria2Obfs) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod real_forwarding;
     use super::*;
     use crate::plan::{ApiPlan, InboundPlan, RuleKind, RuleSetRef, TunPlan};
-    use v2rayr_domain::model::MuxProtocol;
-    use v2rayr_domain::{MuxOptions, Secret};
+    use singport_domain::model::MuxProtocol;
+    use singport_domain::{MuxOptions, Profile, Secret};
 
     fn plan(profile: Profile) -> SessionPlan {
         SessionPlan {
             profile,
-            core_override: None,
             inbound: InboundPlan {
                 listen: "127.0.0.1".into(),
                 port: 10808,
-                http_port: Some(10809),
-                dokodemo: None,
+                forwards: Vec::new(),
                 lan: None,
+                bridge: None,
+                probe: None,
             },
             api: ApiPlan {
                 port: 10812,
@@ -626,90 +737,8 @@ mod tests {
             mux: None,
             log_level: "info".into(),
             block_ads: false,
-            data_dir: "/tmp/v2rayr".into(),
-        }
-    }
-
-    #[test]
-    fn application_ingress_preserves_first_match_and_isolates_the_mixed_port() {
-        use crate::CustomRule;
-        use crate::application_ingress;
-        use v2rayr_domain::RuleApplication;
-
-        let ports = std::env::var("V2RAYR_APPLICATION_PROBE_PORTS").ok();
-        let ports: Vec<u16> = ports
-            .as_deref()
-            .unwrap_or("10808,10809,10812,10813,10814")
-            .split(',')
-            .map(|port| port.parse().unwrap())
-            .collect();
-        let mut plan = plan(Profile::new(
-            "probe",
-            "127.0.0.1",
-            ports[4],
-            Protocol::Socks {
-                username: None,
-                password: None,
-            },
-        ));
-        plan.inbound.port = ports[0];
-        plan.inbound.http_port = Some(ports[1]);
-        plan.api.port = ports[2];
-        plan.sniffing = false;
-        let actions = [RuleAction::Proxy, RuleAction::Block, RuleAction::Direct];
-        plan.rules = actions
-            .into_iter()
-            .map(|action| CustomRule {
-                kind: RuleKind::Domain,
-                value: "localhost".into(),
-                action,
-            })
-            .collect();
-        let identity = |path: &str| RuleApplication {
-            path: path.into(),
-            sha256: "a".repeat(64),
-        };
-        let scopes = vec![
-            vec![identity("/one/Client")],
-            vec![identity("/two/Client")],
-            vec![],
-        ];
-        let secret = "local-probe-only".repeat(2);
-        let (config, provider) =
-            application_ingress::emit(&plan, &scopes, ports[3], secret, "/usr/bin/sing-box".into())
-                .unwrap();
-        let json: Value = serde_json::from_str(&config.body).unwrap();
-        assert!(json["inbounds"][0]["users"].is_null());
-        assert_eq!(json["inbounds"][1]["users"].as_array().unwrap().len(), 3);
-        let rules = json["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["auth_user"], json!(["application-0"]));
-        assert_eq!(rules[0]["inbound"], json!(["application-in"]));
-        assert_eq!(rules[0]["outbound"], "proxy");
-        assert_eq!(rules[1]["auth_user"], json!(["application-1"]));
-        assert_eq!(rules[1]["action"], "reject");
-        assert_eq!(rules[2]["outbound"], "direct");
-        assert!(rules[2]["auth_user"].is_null());
-        plan.policy = RoutingMode::Global;
-        assert!(
-            application_ingress::emit(
-                &plan,
-                &scopes,
-                ports[3],
-                "x".repeat(32),
-                "/usr/bin/sing-box".into(),
-            )
-            .is_err()
-        );
-
-        // The native probe supplies a private temp directory and unused ports.
-        if let Some(path) = std::env::var_os("V2RAYR_APPLICATION_PROBE_DIR") {
-            let path = std::path::Path::new(&path);
-            std::fs::write(path.join("kernel.json"), config.body).unwrap();
-            std::fs::write(
-                path.join("provider.json"),
-                serde_json::to_vec(&provider).unwrap(),
-            )
-            .unwrap();
+            lan_direct: true,
+            data_dir: "/tmp/singport".into(),
         }
     }
 
@@ -729,7 +758,7 @@ mod tests {
             host: Some("cdn.example.com".into()),
             early_data: None,
         })
-        .with_tls(v2rayr_domain::TlsOptions {
+        .with_tls(singport_domain::TlsOptions {
             sni: Some("cdn.example.com".into()),
             alpn: vec!["h2".into()],
             ..Default::default()
@@ -742,28 +771,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the release sing-box and Xray binaries in V2RAYR_TEST_SING_BOX and V2RAYR_TEST_XRAY"]
+    #[ignore = "requires the release sing-box binary in SINGPORT_TEST_SING_BOX"]
     fn imported_profiles_pass_release_kernel_checks() {
         use std::process::Command;
-        let sing_box = std::env::var_os("V2RAYR_TEST_SING_BOX").unwrap();
-        let xray = std::env::var_os("V2RAYR_TEST_XRAY").unwrap();
-        let output = |binary: &std::ffi::OsStr, args: &[&str]| {
-            let result = Command::new(binary).args(args).output().unwrap();
+        let sing_box = std::env::var_os("SINGPORT_TEST_SING_BOX").unwrap();
+        let output = |args: &[&str]| {
+            let result = Command::new(&sing_box).args(args).output().unwrap();
             assert!(result.status.success(), "key generation failed");
             String::from_utf8(result.stdout).unwrap()
         };
-        let keys = output(&xray, &["x25519"]);
-        let public = keys
-            .lines()
-            .find_map(|line| line.strip_prefix("Password (PublicKey): "))
-            .unwrap();
-        let encryption = output(&xray, &["vlessenc"]);
-        let encryption = encryption
-            .lines()
-            .find_map(|line| line.strip_prefix("\"encryption\": \""))
-            .unwrap()
-            .trim_end_matches('"');
-        let keys = output(&sing_box, &["generate", "wg-keypair"]);
+        let keys = output(&["generate", "wg-keypair"]);
         let key = |prefix| {
             let value = keys
                 .lines()
@@ -772,40 +789,121 @@ mod tests {
             url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
         };
         let id = "11111111-1111-4111-8111-111111111111";
+        // A syntactically valid REALITY public key (43-char URL-safe base64);
+        // `check` validates the shape, not reachability.
+        let public = "Qe5Xcu7SOnbv4h5vM4TRN5kL7U8LiT-JN7F-tsuxIC4";
         let fixtures = [
-            ("Vision/TLS", format!("vless://{id}@example.com:8443?type=tcp&security=tls&sni=example.com&flow=xtls-rprx-vision"), CoreKind::SingBox),
-            ("Vision/PQ REALITY", format!("vless://{id}@example.com:3389?type=tcp&security=reality&sni=example.com&fp=chrome&flow=xtls-rprx-vision&sid=04&pbk={public}&encryption={encryption}"), CoreKind::Xray),
-            ("Hysteria2", "hy2://test@example.com:3389?sni=example.com&obfs=gecko&obfs-password=test&mport=3389,3390-3392".into(), CoreKind::SingBox),
-            ("WireGuard", format!("wg://{}@192.0.2.1:51820?publickey={}&address=10.0.0.2%2F32&reserved=0,1,2", key("PrivateKey: "), key("PublicKey: ")), CoreKind::SingBox),
+            ("VMess", format!("vmess://{id}@example.com:443?security=tls")),
+            ("Trojan", "trojan://pw@example.com:443".into()),
+            ("Trojan-Go compatible WS", "trojan-go://pw@example.com:443?type=ws&path=%2Fws".into()),
+            ("Shadowsocks", "ss://YWVzLTI1Ni1nY206cHc=@example.com:8388".into()),
+            ("Hysteria2 basic", "hysteria2://pw@example.com:443".into()),
+            ("TUIC", format!("tuic://{id}:pw@example.com:443")),
+            ("AnyTLS", "anytls://pw@example.com:443".into()),
+            ("SOCKS", "socks://example.com:1080".into()),
+            ("SOCKS4", "socks4://user@example.com:1080".into()),
+            ("SOCKS5", "socks5://user:pw@example.com:1080".into()),
+            ("VMess/QUIC", format!("vmess://{id}@example.com:443?type=quic&security=tls")),
+            ("VLESS/QUIC", format!("vless://{id}@example.com:443?type=quic&security=tls")),
+            ("Trojan/QUIC", "trojan://password@example.com:443?type=quic&security=tls".into()),
+            ("Vision/TLS", format!("vless://{id}@example.com:8443?type=tcp&security=tls&sni=example.com&flow=xtls-rprx-vision")),
+            ("Vision/REALITY", format!("vless://{id}@example.com:3389?type=tcp&security=reality&sni=example.com&fp=chrome&flow=xtls-rprx-vision&sid=04&pbk={public}")),
+            ("Hysteria2", "hy2://test@example.com:3389?sni=example.com&obfs=gecko&obfs-password=test&mport=3389,3390-3392".into()),
+            ("WireGuard", format!("wg://{}@192.0.2.1:51820?publickey={}&address=10.0.0.2%2F32&reserved=0,1,2", key("PrivateKey: "), key("PublicKey: "))),
         ];
         let directory =
-            std::env::temp_dir().join(format!("v2rayr-config-check-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("singport-config-check-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let config = directory.join("fixture.json");
-        for (name, link, expected) in fixtures {
-            let profile = v2rayr_domain::parse_share_link(&link)
+        for (name, link) in fixtures {
+            let profile = singport_domain::parse_share_link(&link)
                 .unwrap_or_else(|_| panic!("{name} import failed"));
             let mut plan = plan(profile);
+            plan.mux = Some(MuxOptions {
+                enabled: true,
+                concurrency: Some(8),
+                protocol: Some(MuxProtocol::Smux),
+            });
             plan.data_dir = directory.display().to_string();
             let emitted = crate::emit(&plan).unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(emitted.core, expected, "{name}");
-            std::fs::write(&config, emitted.body).unwrap();
-            let output = if expected == CoreKind::Xray {
-                Command::new(&xray)
-                    .arg("-test")
-                    .arg("-c")
-                    .arg(&config)
-                    .output()
-            } else {
-                Command::new(&sing_box)
+            assert_eq!(emitted.core, CoreKind::SingBox, "{name}");
+            if name == "SOCKS4" {
+                let value: Value = serde_json::from_str(&emitted.body).unwrap();
+                assert_eq!(value["outbounds"][0]["version"], "4");
+                assert_eq!(value["outbounds"][0]["username"], "user");
+            }
+            if name == "Trojan-Go compatible WS" {
+                let value: Value = serde_json::from_str(&emitted.body).unwrap();
+                assert_eq!(value["outbounds"][0]["type"], "trojan");
+                assert_eq!(value["outbounds"][0]["transport"]["type"], "ws");
+            }
+            for body in [emitted.body, pac_bootstrap(&plan, 12345, "test").unwrap()] {
+                std::fs::write(&config, body).unwrap();
+                let output = Command::new(&sing_box)
                     .arg("check")
                     .arg("-c")
                     .arg(&config)
                     .arg("-D")
                     .arg(&directory)
                     .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
-            .unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the release sing-box binary in SINGPORT_TEST_SING_BOX"]
+    fn socks_http_and_local_forwarding_pass_sing_box_check() {
+        use std::process::Command;
+        let sing_box = std::env::var_os("SINGPORT_TEST_SING_BOX").unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("singport-config-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let config = directory.join("fixture.json");
+        let profiles = [
+            (
+                "socks",
+                Protocol::Socks {
+                    username: Some("user".into()),
+                    password: Some(Secret::new("pw")),
+                },
+            ),
+            (
+                "http",
+                Protocol::Http {
+                    username: None,
+                    password: None,
+                },
+            ),
+        ];
+        for (name, protocol) in profiles {
+            let profile = Profile::new(name, "203.0.113.1", 1080, protocol);
+            let mut plan = plan(profile);
+            plan.data_dir = directory.display().to_string();
+            // Exercise the new local-forwarding inbound on every fixture.
+            plan.inbound.forwards = vec![singport_domain::forwarding::ForwardRule {
+                listen_port: 18443,
+                address: "internal.lan".into(),
+                target_port: 8443,
+                policy: Default::default(),
+            }];
+            let emitted = crate::emit(&plan).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(emitted.core, CoreKind::SingBox, "{name}");
+            std::fs::write(&config, emitted.body).unwrap();
+            let output = Command::new(&sing_box)
+                .arg("check")
+                .arg("-c")
+                .arg(&config)
+                .arg("-D")
+                .arg(&directory)
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{name}: {}",
@@ -822,6 +920,44 @@ mod tests {
         assert_eq!(value["inbounds"][0]["listen_port"], 10808);
         assert!(value["inbounds"][0].get("sniff").is_none());
         assert_eq!(value["route"]["rules"][0]["action"], "sniff");
+    }
+
+    #[test]
+    fn quic_requires_tls_and_no_extra_security_in_sessions_and_bootstrap() {
+        let link = "vmess://11111111-1111-4111-8111-111111111111@example.com:443?type=quic";
+        let parse = |suffix: &str| {
+            plan(singport_domain::parse_share_link(&format!("{link}{suffix}")).unwrap())
+        };
+        let good = parse("&security=tls&quicSecurity=none&headerType=none");
+        let old = parse("&security=tls&sni=none");
+        assert_eq!(
+            emitted(&old)["outbounds"][0]["tls"]["server_name"],
+            "example.com"
+        );
+        assert!(emit(&parse("&security=tls&sni=aes-128-gcm")).is_err());
+        let bootstrap: Value =
+            serde_json::from_str(&pac_bootstrap(&good, 12345, "test").unwrap()).unwrap();
+        for config in [emitted(&good), bootstrap] {
+            let proxy = &config["outbounds"][0];
+            assert_eq!(proxy["transport"], json!({"type":"quic"}));
+            assert_eq!(proxy["tls"]["server_name"], "example.com");
+            assert_eq!(proxy["tls"]["enabled"], true);
+        }
+        for suffix in [
+            "",
+            "&security=tls&key=secret",
+            "&security=tls&quicSecurity=aes-128-gcm",
+            "&security=tls&headerType=srtp",
+        ] {
+            let bad = parse(suffix);
+            for result in [
+                emit(&bad).map(|_| ()),
+                pac_bootstrap(&bad, 12345, "test").map(|_| ()),
+            ] {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("QUIC") && !err.contains("secret"), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -847,9 +983,8 @@ mod tests {
     }
 
     #[test]
-    fn tun_adds_a_tun_inbound_and_drops_the_http_port() {
+    fn tun_adds_a_tun_inbound() {
         let mut plan = plan(vless_ws());
-        plan.inbound.http_port = None;
         plan.tun = Some(TunPlan {
             mtu: 1500,
             interface: "utun9".into(),
@@ -880,7 +1015,14 @@ mod tests {
         let value = emitted(&plan);
         assert_eq!(value["route"]["final"], "direct");
         assert_eq!(value["dns"]["final"], "dns-local");
-        assert_eq!(value["route"]["rules"], json!([{"action": "sniff"}]));
+        // Only the fixed rules remain: sniffing and the localhost answer.
+        assert_eq!(
+            value["route"]["rules"],
+            json!([
+                {"action": "sniff"},
+                {"domain_suffix": ["localhost"], "action": "resolve", "server": "dns-hosts"}
+            ])
+        );
     }
 
     #[test]
@@ -888,11 +1030,15 @@ mod tests {
         let mut plan = plan(vless_ws());
         plan.rules = vec![
             crate::plan::CustomRule {
+                applications: Vec::new(),
+                process_names: Vec::new(),
                 kind: RuleKind::DomainSuffix,
                 value: "corp.example".into(),
                 action: RuleAction::Direct,
             },
             crate::plan::CustomRule {
+                applications: Vec::new(),
+                process_names: Vec::new(),
                 kind: RuleKind::Domain,
                 value: "ads.example".into(),
                 action: RuleAction::Block,
@@ -905,6 +1051,286 @@ mod tests {
             json!(["ads.example"])
         );
         assert_eq!(rules.last().expect("last")["action"], "reject");
+    }
+
+    fn scoped(
+        application: &str,
+        kind: RuleKind,
+        value: &str,
+        action: RuleAction,
+    ) -> crate::plan::CustomRule {
+        crate::plan::CustomRule {
+            applications: vec![format!("C:\\Apps\\{application}.exe")],
+            process_names: Vec::new(),
+            kind,
+            value: value.into(),
+            action,
+        }
+    }
+
+    fn route_rules(plan: &SessionPlan) -> Vec<Value> {
+        emitted(plan)["route"]["rules"]
+            .as_array()
+            .expect("rules")
+            .clone()
+    }
+
+    fn is_infra(rule: &Value) -> bool {
+        rule.get("ip_cidr").is_some()
+            && rule["outbound"] == "direct"
+            && rule.as_object().is_some_and(|fields| fields.len() == 2)
+    }
+
+    /// The shared infrastructure exceptions, without sniffing or custom rules.
+    fn infra_rules(plan: &SessionPlan) -> Vec<Value> {
+        route_rules(plan).into_iter().filter(is_infra).collect()
+    }
+
+    fn is_fixed(rule: &Value) -> bool {
+        rule["action"] == "sniff"
+            || rule["action"] == "resolve"
+            || rule.get("inbound").is_some()
+            || is_infra(rule)
+    }
+
+    /// Everything after sniffing, the localhost answer and the exceptions.
+    fn custom_route(plan: &SessionPlan) -> Vec<Value> {
+        route_rules(plan).into_iter().skip_while(is_fixed).collect()
+    }
+
+    #[test]
+    fn application_rules_carry_their_process_path_and_never_batch() {
+        let mut plan = plan(vless_ws());
+        plan.rules = vec![
+            scoped(
+                "cursor",
+                RuleKind::DomainSuffix,
+                "example.com",
+                RuleAction::Proxy,
+            ),
+            crate::plan::CustomRule {
+                applications: Vec::new(),
+                process_names: Vec::new(),
+                kind: RuleKind::DomainSuffix,
+                value: "other.com".into(),
+                action: RuleAction::Proxy,
+            },
+            scoped(
+                "cursor",
+                RuleKind::DomainSuffix,
+                "third.com",
+                RuleAction::Proxy,
+            ),
+        ];
+        let rules = custom_route(&plan);
+        assert_eq!(
+            rules.len(),
+            3,
+            "a scoped rule never merges with its neighbours"
+        );
+        assert_eq!(
+            rules[0],
+            json!({"process_path": ["C:\\Apps\\cursor.exe"], "domain_suffix": ["example.com"], "outbound": "proxy"})
+        );
+        assert_eq!(
+            rules[1],
+            json!({"domain_suffix": ["other.com"], "outbound": "proxy"})
+        );
+        assert_eq!(rules[2]["process_path"], json!(["C:\\Apps\\cursor.exe"]));
+    }
+
+    #[test]
+    fn any_destination_application_rule_matches_on_the_process_alone() {
+        let mut plan = plan(vless_ws());
+        plan.rules = vec![scoped("cursor", RuleKind::Domain, "*", RuleAction::Proxy)];
+        assert_eq!(
+            custom_route(&plan)[0],
+            json!({"process_path": ["C:\\Apps\\cursor.exe"], "outbound": "proxy"})
+        );
+        // Without an application limit `*` stays an ordinary domain value; it
+        // must never turn into a catch-all.
+        let mut bare = plan.clone();
+        bare.rules = vec![crate::plan::CustomRule {
+            applications: Vec::new(),
+            process_names: Vec::new(),
+            kind: RuleKind::Domain,
+            value: "*".into(),
+            action: RuleAction::Proxy,
+        }];
+        assert_eq!(custom_route(&bare)[0]["domain"], json!(["*"]));
+        assert!(custom_route(&bare)[0].get("process_path").is_none());
+    }
+
+    #[test]
+    fn infrastructure_exceptions_precede_custom_rules_in_every_policy() {
+        let mut plan = plan(vless_ws());
+        plan.rules = vec![crate::plan::CustomRule {
+            applications: Vec::new(),
+            process_names: Vec::new(),
+            kind: RuleKind::IpCidr,
+            value: "192.168.1.0/24".into(),
+            action: RuleAction::Proxy,
+        }];
+        for policy in [RoutingMode::Rule, RoutingMode::Global] {
+            plan.policy = policy;
+            let rules = infra_rules(&plan);
+            assert_eq!(rules[0]["ip_cidr"][0], "127.0.0.0/8");
+            assert_eq!(rules[0]["outbound"], "direct");
+            assert_eq!(rules[1]["ip_cidr"][0], "10.0.0.0/8");
+            assert_eq!(rules[1]["outbound"], "direct");
+        }
+        // Rule mode keeps the user's rule after the exceptions; Global drops it.
+        plan.policy = RoutingMode::Rule;
+        assert_eq!(
+            route_rules(&plan).len(),
+            5,
+            "sniff, localhost, two exceptions, one rule"
+        );
+        plan.policy = RoutingMode::Global;
+        assert_eq!(
+            route_rules(&plan).len(),
+            4,
+            "sniff, localhost and two exceptions"
+        );
+        // Turning "LAN direct" off hands private ranges back to the rules.
+        plan.policy = RoutingMode::Rule;
+        plan.lan_direct = false;
+        assert_eq!(infra_rules(&plan).len(), 1);
+        assert_eq!(custom_route(&plan)[0]["ip_cidr"], json!(["192.168.1.0/24"]));
+        // Direct sends nothing through the node, so it needs no exception.
+        plan.policy = RoutingMode::Direct;
+        assert_eq!(
+            route_rules(&plan),
+            vec![
+                json!({"action": "sniff"}),
+                json!({"domain_suffix": ["localhost"], "action": "resolve", "server": "dns-hosts"})
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_authenticated_handoff_skips_the_mixed_and_lan_rule_table() {
+        let mut plan = plan(vless_ws());
+        plan.inbound.bridge = Some((10816, "b".repeat(32)));
+        plan.inbound.lan = Some(crate::LanInboundPlan {
+            address: "192.168.1.10".parse().unwrap(),
+            socks_port: 10817,
+            http_port: 10817,
+            password: "l".repeat(32),
+        });
+        plan.rules.push(scoped(
+            "client",
+            RuleKind::Domain,
+            "blocked.test",
+            RuleAction::Block,
+        ));
+        let config = emitted(&plan);
+        let inbound = config["inbounds"].as_array().unwrap();
+        let handoff = inbound
+            .iter()
+            .find(|item| item["tag"] == "tun-bridge-in")
+            .unwrap();
+        assert_eq!(handoff["listen"], "127.0.0.1");
+        assert_eq!(handoff["users"][0]["username"], "tun");
+        assert_eq!(handoff["users"][0]["password"], "b".repeat(32));
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules[0],
+            json!({"inbound":["tun-bridge-in"],"outbound":"proxy"})
+        );
+        assert!(rules[1..].iter().all(|r| r.get("inbound").is_none()));
+        assert_eq!(rules.last().unwrap()["action"], "reject");
+        assert_eq!(config["route"]["final"], "direct");
+        plan.inbound.bridge = Some((10817, "b".repeat(32)));
+        assert!(plan.check().is_err());
+        plan.inbound.bridge = Some((10816, String::new()));
+        assert!(plan.check().is_err());
+    }
+
+    #[test]
+    fn the_probe_inbound_exists_only_when_asked_for_and_always_reaches_the_node() {
+        let mut plan = plan(vless_ws());
+        assert!(
+            emitted(&plan)["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|inbound| inbound["tag"] != "probe-in"),
+            "no probe inbound by default"
+        );
+        plan.inbound.probe = Some((18443, "p".repeat(32)));
+        for policy in [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct] {
+            plan.policy = policy;
+            let value = emitted(&plan);
+            let inbound = value["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|inbound| inbound["tag"] == "probe-in")
+                .expect("probe inbound");
+            assert_eq!(inbound["listen"], "127.0.0.1");
+            assert_eq!(inbound["listen_port"], 18443);
+            let rules = value["route"]["rules"].as_array().unwrap();
+            let probe = rules
+                .iter()
+                .position(|rule| rule["inbound"][0] == "probe-in")
+                .expect("probe rule");
+            assert_eq!(rules[probe]["outbound"], "proxy");
+            assert_eq!(inbound["users"][0]["password"], "p".repeat(32));
+            assert!(!rules[..probe].iter().any(is_infra));
+            assert!(rules[..probe].iter().all(is_fixed));
+            assert!(
+                rules[probe + 1..]
+                    .iter()
+                    .all(|rule| rule.get("inbound").is_none())
+            );
+        }
+        assert!(custom_route(&plan).is_empty());
+        plan.inbound.probe = Some((plan.inbound.port, "p".repeat(32)));
+        assert!(plan.check().is_err());
+    }
+
+    #[test]
+    fn the_node_address_is_an_infrastructure_exception_when_it_is_an_ip() {
+        let mut plan = plan(vless_ws());
+        plan.profile.address = "203.0.113.9".into();
+        let cidrs = infra_rules(&plan)[0]["ip_cidr"].as_array().unwrap().clone();
+        assert!(cidrs.contains(&json!("203.0.113.9/32")));
+        plan.profile.address = "node.example.com".into();
+        let cidrs = infra_rules(&plan)[0]["ip_cidr"].as_array().unwrap().clone();
+        assert_eq!(cidrs.len(), 4, "a domain node address adds no IP exception");
+    }
+
+    #[test]
+    fn localhost_is_resolved_by_the_kernel_before_the_exceptions() {
+        let mut plan = plan(vless_ws());
+        for policy in [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct] {
+            plan.policy = policy;
+            let value = emitted(&plan);
+            assert_eq!(value["dns"]["servers"][0]["type"], "hosts");
+            assert_eq!(
+                value["dns"]["servers"][0]["predefined"]["localhost"],
+                json!(["127.0.0.1", "::1"])
+            );
+            // DNS rules are never consulted: outbounds resolve via dns-local.
+            assert!(value["dns"].get("rules").is_none());
+            let rules = value["route"]["rules"].as_array().expect("rules");
+            let resolve = rules
+                .iter()
+                .position(|rule| rule["action"] == "resolve")
+                .expect("localhost is resolved in every policy");
+            assert_eq!(
+                rules[resolve],
+                json!({"domain_suffix": ["localhost"], "action": "resolve", "server": "dns-hosts"})
+            );
+            // Right after sniffing: ahead of every exception and custom rule.
+            assert!(
+                rules[..resolve]
+                    .iter()
+                    .all(|rule| rule["action"] == "sniff")
+            );
+            assert_eq!(value["route"]["default_domain_resolver"], "dns-local");
+        }
     }
 
     #[test]
@@ -929,6 +1355,56 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_global_options_are_omitted_per_protocol() {
+        let mut test_plan = plan(vless_ws());
+        test_plan.mux = Some(MuxOptions {
+            enabled: true,
+            concurrency: Some(8),
+            protocol: Some(MuxProtocol::Smux),
+        });
+        for link in [
+            "anytls://pw@example.com:443",
+            "hy2://pw@example.com:443",
+            "tuic://11111111-1111-4111-8111-111111111111:pw@example.com:443",
+            "socks4://userid@example.com:1080",
+            "socks5://example.com:1080",
+            "http-proxy://example.com:3128",
+        ] {
+            test_plan.profile = singport_domain::parse_share_link(link).unwrap();
+            let config = emitted(&test_plan);
+            let proxy = &config["outbounds"][0];
+            assert!(proxy.get("multiplex").is_none());
+            if link.starts_with("anytls:") {
+                assert!(proxy.get("tcp_fast_open").is_none());
+            } else if link.starts_with("socks4:") {
+                assert_eq!(proxy["version"], "4");
+                assert_eq!(proxy["username"], "userid");
+            } else if link.starts_with("socks5:") {
+                assert_eq!(proxy["version"], "5");
+            }
+        }
+        test_plan.profile =
+            singport_domain::parse_share_link("socks4://user:pw@example.com:1080").unwrap();
+        assert!(emit(&test_plan).is_err());
+    }
+
+    #[test]
+    fn wireguard_bootstrap_uses_the_same_endpoint_without_user_listeners() {
+        let node = singport_domain::parse_share_link(
+            "wg://cHJpdmF0ZQ==@example.com:51820?publickey=cHVibGlj&address=10.0.0.2/32",
+        )
+        .unwrap();
+        let plan = plan(node);
+        let bootstrap: Value =
+            serde_json::from_str(&pac_bootstrap(&plan, 12345, "test").unwrap()).unwrap();
+        assert_eq!(bootstrap["endpoints"][0]["type"], "wireguard");
+        assert_eq!(bootstrap["endpoints"], emitted(&plan)["endpoints"]);
+        assert_eq!(bootstrap["inbounds"].as_array().unwrap().len(), 1);
+        assert_eq!(bootstrap["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(bootstrap["inbounds"][0]["listen_port"], 12345);
+    }
+
+    #[test]
     fn mux_is_emitted_only_when_enabled() {
         let mut plan = plan(vless_ws());
         plan.mux = Some(MuxOptions {
@@ -950,7 +1426,7 @@ mod tests {
             Protocol::Hysteria2 {
                 password: Secret::new("pw"),
                 obfs: Some(Hysteria2Obfs {
-                    kind: v2rayr_domain::ObfsKind::Salamander,
+                    kind: singport_domain::ObfsKind::Salamander,
                     password: Secret::new("obfs"),
                 }),
                 up_mbps: Some(50),
@@ -968,6 +1444,135 @@ mod tests {
     }
 
     #[test]
+    fn socks_nodes_emit_socks5_with_optional_credentials() {
+        let authed = Profile::new(
+            "socks",
+            "203.0.113.10",
+            1080,
+            Protocol::Socks {
+                username: Some("user".into()),
+                password: Some(Secret::new("pw")),
+            },
+        );
+        let value = emitted(&plan(authed));
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["type"], "socks");
+        assert_eq!(outbound["tag"], "proxy");
+        assert_eq!(outbound["server"], "203.0.113.10");
+        assert_eq!(outbound["server_port"], 1080);
+        assert_eq!(outbound["version"], "5");
+        assert_eq!(outbound["username"], "user");
+        assert_eq!(outbound["password"], "pw");
+
+        let open = Profile::new(
+            "socks",
+            "203.0.113.10",
+            1080,
+            Protocol::Socks {
+                username: None,
+                password: None,
+            },
+        );
+        let outbound = &emitted(&plan(open))["outbounds"][0];
+        assert_eq!(outbound["type"], "socks");
+        assert_eq!(outbound["version"], "5");
+        assert!(outbound.get("username").is_none());
+        assert!(outbound.get("password").is_none());
+    }
+
+    #[test]
+    fn http_nodes_emit_optional_credentials() {
+        let authed = Profile::new(
+            "http",
+            "203.0.113.20",
+            8080,
+            Protocol::Http {
+                username: Some("user".into()),
+                password: Some(Secret::new("pw")),
+            },
+        );
+        let value = emitted(&plan(authed));
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["type"], "http");
+        assert_eq!(outbound["tag"], "proxy");
+        assert_eq!(outbound["server"], "203.0.113.20");
+        assert_eq!(outbound["server_port"], 8080);
+        assert_eq!(outbound["username"], "user");
+        assert_eq!(outbound["password"], "pw");
+
+        let open = Profile::new(
+            "http",
+            "203.0.113.20",
+            8080,
+            Protocol::Http {
+                username: None,
+                password: None,
+            },
+        );
+        let outbound = &emitted(&plan(open))["outbounds"][0];
+        assert_eq!(outbound["type"], "http");
+        assert!(outbound.get("username").is_none());
+        assert!(outbound.get("password").is_none());
+    }
+
+    #[test]
+    fn forward_overrides_are_listener_scoped_in_every_routing_mode() {
+        use singport_domain::forwarding::{ForwardPolicy::*, ForwardRule};
+        let mut p = plan(vless_ws());
+        p.inbound.forwards = [Follow, Direct, Proxy]
+            .into_iter()
+            .enumerate()
+            .map(|(index, policy)| ForwardRule {
+                listen_port: 16000 + index as u16,
+                address: "example.org".into(),
+                target_port: 443,
+                policy,
+            })
+            .collect();
+        for mode in [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct] {
+            p.policy = mode;
+            let rules = route_rules(&p);
+            assert_eq!(
+                rules[0],
+                json!({"inbound":["forward-16001"],"outbound":"direct"})
+            );
+            assert_eq!(
+                rules[1],
+                json!({"inbound":["forward-16002"],"outbound":"proxy"})
+            );
+            assert!(
+                !rules
+                    .iter()
+                    .any(|r| r["inbound"] == json!(["forward-16000"]))
+            );
+        }
+        p.inbound.forwards[0].listen_port = p.api.port;
+        assert!(crate::emit(&p).is_err());
+    }
+
+    #[test]
+    fn port_forwarding_emits_a_direct_inbound() {
+        let mut plan = plan(vless_ws());
+        plan.inbound.forwards = vec![singport_domain::forwarding::ForwardRule {
+            listen_port: 18443,
+            address: "internal.lan".into(),
+            target_port: 8443,
+            policy: Default::default(),
+        }];
+        let value = emitted(&plan);
+        let inbounds = value["inbounds"].as_array().expect("inbounds");
+        let forward = inbounds
+            .iter()
+            .find(|inbound| inbound["tag"] == "forward-18443")
+            .expect("forward inbound");
+        assert_eq!(forward["type"], "direct");
+        assert_eq!(forward["listen"], "127.0.0.1");
+        assert_eq!(forward["listen_port"], 18443);
+        assert_eq!(forward["override_address"], "internal.lan");
+        assert_eq!(forward["override_port"], 8443);
+    }
+
+    #[test]
     fn a_bad_log_level_falls_back_to_info() {
         let mut plan = plan(vless_ws());
         plan.log_level = "verbose".into();
@@ -975,12 +1580,85 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_nodes_are_rejected_before_emission() {
+    fn a_rule_with_path_and_name_matchers_splits_into_two_or_rules() {
+        let mut plan = plan(vless_ws());
+        plan.policy = RoutingMode::Rule;
+        plan.rules = vec![crate::plan::CustomRule {
+            applications: vec![r"C:\Apps\Cursor.exe".into()],
+            process_names: vec!["Cursor.exe".into()],
+            kind: RuleKind::DomainSuffix,
+            value: "example.com".into(),
+            action: RuleAction::Proxy,
+        }];
+        let rules = custom_route(&plan);
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(rules[0]["process_name"], json!(["Cursor.exe"]));
+        assert_eq!(rules[0]["domain_suffix"], json!(["example.com"]));
+        assert!(rules[0].get("process_path").is_none());
+        assert_eq!(rules[0]["outbound"], "proxy");
+        assert_eq!(rules[1]["process_path"], json!([r"C:\Apps\Cursor.exe"]));
+        assert_eq!(rules[1]["domain_suffix"], json!(["example.com"]));
+        assert!(rules[1].get("process_name").is_none());
+        assert_eq!(rules[1]["outbound"], "proxy");
+    }
+
+    #[test]
+    fn process_rules_are_never_emitted() {
+        let mut plan = plan(vless_ws());
+        plan.policy = RoutingMode::Rule;
+        plan.rules = vec![crate::plan::CustomRule {
+            applications: Vec::new(),
+            process_names: Vec::new(),
+            kind: RuleKind::Process,
+            value: "curl".into(),
+            action: RuleAction::Proxy,
+        }];
+        let route = emitted(&plan);
+        let rules = route["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().all(|rule| rule.get("process_name").is_none()));
+        assert!(rules.iter().all(|rule| !rule.to_string().contains("curl")));
+    }
+
+    #[test]
+    fn naive_uses_native_quic_and_preserves_credentials_in_both_configs() {
+        for (scheme, quic) in [
+            ("naive", false),
+            ("naive+https", false),
+            ("naive+quic", true),
+        ] {
+            let link =
+                format!("{scheme}://u%40ser:p%3A%2F%23%40@127.0.0.1:8443?sni=edge.example.com");
+            let node = singport_domain::parse_share_link(&link).unwrap();
+            let mut session = plan(node);
+            session.mux = Some(MuxOptions {
+                enabled: true,
+                protocol: Some(MuxProtocol::Smux),
+                concurrency: Some(8),
+            });
+            let boot =
+                serde_json::from_str(&pac_bootstrap(&session, 12345, "probe").unwrap()).unwrap();
+            for config in [emitted(&session), boot] {
+                let proxy = &config["outbounds"][0];
+                assert_eq!(proxy["type"], "naive");
+                assert_eq!(proxy["quic"], quic);
+                assert_eq!(proxy["username"], "u@ser");
+                assert_eq!(proxy["password"], "p:/#@");
+                assert_eq!(proxy["tls"]["server_name"], "edge.example.com");
+                assert_eq!(proxy["tls"]["enabled"], true);
+                for option in ["transport", "multiplex", "tcp_fast_open"] {
+                    assert!(proxy.get(option).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn naive_without_tls_is_rejected_before_emission() {
         let node = Profile::new(
             "x",
             "a.com",
             443,
-            Protocol::Naive(v2rayr_domain::Naive {
+            Protocol::Naive(singport_domain::Naive {
                 username: "u".into(),
                 password: Secret::new("p"),
                 quic: false,

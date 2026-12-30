@@ -1,25 +1,22 @@
 //! Kernel configuration emission.
 //!
-//! The app never writes JSON/YAML by hand: it builds a [`SessionPlan`], asks a
-//! kernel-specific emitter for a config, then validates the result (unique tags,
+//! The app never writes JSON/YAML by hand: it builds a [`SessionPlan`], asks
+//! the sing-box emitter for a config, then validates the result (unique tags,
 //! every route target exists, sane ports) before anything reaches disk. That
 //! ordering is the whole point of this crate — a bad config must fail here, not
 //! as a kernel crash after the UI already said "已连接".
 
-pub mod application_ingress;
 pub mod capability;
-pub mod mihomo;
 pub mod plan;
 pub mod routing;
 pub mod singbox;
+pub use singbox::PROXY_TAG;
 pub mod validate;
-pub mod xray;
-mod yaml;
 
+use singport_domain::{CoreKind, ErrorCode};
 use thiserror::Error;
-use v2rayr_domain::{CoreKind, ErrorCode};
 
-pub use capability::{Capability, capabilities, choose_core};
+pub use capability::choose_core;
 pub use plan::{
     ApiPlan, CustomRule, DnsPlan, InboundPlan, LAN_USERNAME, LanInboundPlan, RoutingMode,
     RuleAction, RuleKind, RuleSetKind, RuleSetRef, SessionPlan, TunPlan,
@@ -55,14 +52,12 @@ impl ConfigError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Json,
-    Yaml,
 }
 
 impl Format {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Json => "json",
-            Self::Yaml => "yaml",
         }
     }
 }
@@ -73,8 +68,8 @@ pub struct EmittedConfig {
     pub core: CoreKind,
     pub format: Format,
     pub body: String,
-    /// Things the user should know and the UI may surface ("Xray runs SOCKS on
-    /// 10808 and HTTP on 10809").
+    /// Things the user should know and the UI may surface ("sing-box serves
+    /// HTTP and SOCKS on the same mixed inbound").
     pub notes: Vec<String>,
 }
 
@@ -101,18 +96,12 @@ impl EmittedConfig {
     }
 }
 
-/// Emit a config for whichever kernel the capability matrix picks.
+/// Emit the sing-box config for the plan's node and policy.
 pub fn emit(plan: &SessionPlan) -> Result<EmittedConfig, ConfigError> {
     plan.check()?;
-    let core = choose_core(&plan.profile, plan.core_override)?;
-    emit_for(core, plan)
-}
-
-pub fn emit_for(core: CoreKind, plan: &SessionPlan) -> Result<EmittedConfig, ConfigError> {
+    let core = choose_core(&plan.profile)?;
     let emitted = match core {
         CoreKind::SingBox => singbox::emit(plan)?,
-        CoreKind::Xray => xray::emit(plan)?,
-        CoreKind::Mihomo => mihomo::emit(plan)?,
     };
     emitted.validated()
 }

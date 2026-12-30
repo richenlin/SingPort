@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Row, params};
+use singport_domain::{DomainError, ErrorCode, NodeFilter, Profile};
 use uuid::Uuid;
-use v2rayr_domain::{DomainError, ErrorCode, NodeFilter, Profile};
 
 use crate::{Database, Sealer, StoreError};
 
@@ -344,6 +344,15 @@ impl Database {
         Ok(())
     }
 
+    /// Rewrites the dedupe fingerprint of a stored node in place.
+    pub fn set_fingerprint(&self, id: Uuid, fingerprint: &str) -> Result<(), StoreError> {
+        self.conn().execute(
+            "UPDATE profiles SET fingerprint = ?2 WHERE id = ?1",
+            params![id.to_string(), fingerprint],
+        )?;
+        Ok(())
+    }
+
     pub fn record_latency(&self, id: Uuid, ms: u32, method: &str) -> Result<(), StoreError> {
         self.conn().execute(
             "UPDATE profiles SET latency_ms = ?2, latency_method = ?3, latency_tested_at = ?4
@@ -390,8 +399,8 @@ impl FavoriteFlag for bool {
 mod tests {
     use super::*;
     use crate::secret::PlaintextSealer;
-    use v2rayr_domain::fingerprint::fingerprint;
-    use v2rayr_domain::{Protocol, Secret};
+    use singport_domain::fingerprint::fingerprint;
+    use singport_domain::{Protocol, Secret};
 
     fn profile(remark: &str) -> Profile {
         Profile::new(

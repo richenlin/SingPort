@@ -1,4 +1,4 @@
-//! Persistence for v2rayR.
+//! Persistence for Singport.
 //!
 //! Everything the app needs to survive a restart lives here: the node list, the
 //! subscriptions and their per-subscription state, custom routing rules, the
@@ -7,7 +7,7 @@
 //!
 //! Design notes
 //! ------------
-//! * One writer. The desktop app serialises mutations through `v2rayr-app`, so a
+//! * One writer. The desktop app serialises mutations through `singport-app`, so a
 //!   single connection behind a `Mutex` is both sufficient and simpler than a
 //!   pool.
 //! * Nodes are stored as a JSON payload (`domain::Profile`) plus the columns we
@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 pub use secret::{Sealer, open_sealer};
+use singport_domain::{DomainError, ErrorCode};
 use thiserror::Error;
-use v2rayr_domain::{DomainError, ErrorCode};
 
 pub use profiles::{LatencySample, ProfileUpsert, StoredProfile};
 pub use rules::{RuleAction, RuleKind, RuleRow};
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn opening_twice_is_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("v2rayr.db");
+        let path = dir.path().join("singport.db");
         {
             let db = Database::open(&path).expect("first open");
             assert_eq!(db.schema_version().expect("version"), SCHEMA_VERSION);
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn a_newer_schema_is_refused_instead_of_downgraded() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("v2rayr.db");
+        let path = dir.path().join("singport.db");
         {
             let db = Database::open(&path).expect("open");
             db.conn

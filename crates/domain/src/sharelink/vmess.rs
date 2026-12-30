@@ -158,7 +158,11 @@ impl VmessJson {
             .as_str()
         {
             "tls" | "reality" | "xtls" => Some(TlsOptions {
-                sni: self.sni.or_else(|| self.host.clone()),
+                sni: if matches!(transport, Transport::Quic { .. }) {
+                    self.sni
+                } else {
+                    self.sni.or_else(|| self.host.clone())
+                },
                 alpn: self
                     .alpn
                     .map(|alpn| alpn.split(',').map(|part| part.trim().to_owned()).collect())
@@ -202,6 +206,14 @@ fn build_transport(
     path: Option<&str>,
     host: Option<&str>,
 ) -> Result<Transport, DomainError> {
+    // In classic VMess QUIC links host/path encode security/key, not SNI or an HTTP path.
+    if net.eq_ignore_ascii_case("quic") {
+        return Ok(Transport::Quic {
+            security: super::quic_security(host.unwrap_or_default())?,
+            key: Secret::new(path.unwrap_or_default()),
+            header: header.to_owned(),
+        });
+    }
     let path = path
         .filter(|path| !path.is_empty())
         .unwrap_or("/")
@@ -241,11 +253,6 @@ fn build_transport(
         "kcp" | "mkcp" => Transport::Mkcp {
             header: crate::model::MkcpHeader::parse(header),
             seed: None,
-        },
-        "quic" => Transport::Quic {
-            security: crate::model::QuicSecurity::None,
-            key: Secret::default(),
-            header: header.to_owned(),
         },
         other => return Err(DomainError::new(ErrorCode::UnsupportedTransport).with_detail(other)),
     };

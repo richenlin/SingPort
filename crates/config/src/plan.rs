@@ -4,7 +4,7 @@
 //! custom rules and the (already resolved) proxy node. Emitters translate; they
 //! never invent policy.
 
-use v2rayr_domain::{CoreKind, MuxOptions, Profile};
+use singport_domain::{MuxOptions, Profile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingMode {
@@ -46,6 +46,28 @@ pub struct CustomRule {
     pub kind: RuleKind,
     pub value: String,
     pub action: RuleAction,
+    /// Executable paths this rule is limited to, in the form the kernel
+    /// compares against. Empty with `process_names` empty means every
+    /// application. Emitters must keep the limit: dropping it would apply the
+    /// rule to all traffic.
+    pub applications: Vec<String>,
+    /// Executable file names this rule is limited to (`Cursor.exe`). Paths and
+    /// names combine with "or": any listed application matches.
+    pub process_names: Vec<String>,
+}
+
+impl CustomRule {
+    /// A domain rule with value `*` means any destination, but only together
+    /// with an application limit. A bare `*` must not become a match-all rule.
+    pub fn matches_any_destination(&self) -> bool {
+        (!self.applications.is_empty() || !self.process_names.is_empty())
+            && matches!(self.kind, RuleKind::Domain)
+            && matches!(self.value.as_str(), "*" | "*.")
+    }
+
+    pub fn has_application_limit(&self) -> bool {
+        !self.applications.is_empty() || !self.process_names.is_empty()
+    }
 }
 
 /// A binary rule set shipped with the app or downloaded on first use.
@@ -74,10 +96,17 @@ pub enum RuleSetKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundPlan {
     pub listen: String,
+    /// sing-box serves HTTP and SOCKS on this one mixed inbound; the separate
+    /// HTTP listener of the removed Xray core is gone.
     pub port: u16,
-    pub http_port: Option<u16>,
-    pub dokodemo: Option<(u16, String, u16)>,
+    pub forwards: Vec<singport_domain::forwarding::ForwardRule>,
     pub lan: Option<LanInboundPlan>,
+    /// Private SOCKS handoff for traffic already routed by the TUN gateway.
+    pub bridge: Option<(u16, String)>,
+    /// Loopback port of an inbound whose every connection goes to the node.
+    /// It exists so a probe measures the node rather than the route rules.
+    /// `None` on kernels without one.
+    pub probe: Option<(u16, String)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -98,7 +127,7 @@ impl std::fmt::Debug for LanInboundPlan {
     }
 }
 
-pub const LAN_USERNAME: &str = "v2rayr";
+pub const LAN_USERNAME: &str = "singport";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiPlan {
@@ -135,7 +164,6 @@ impl Default for DnsPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionPlan {
     pub profile: Profile,
-    pub core_override: Option<CoreKind>,
     pub inbound: InboundPlan,
     pub api: ApiPlan,
     pub tun: Option<TunPlan>,
@@ -149,12 +177,51 @@ pub struct SessionPlan {
     pub mux: Option<MuxOptions>,
     pub log_level: String,
     pub block_ads: bool,
+    /// Keep private networks (10/8, 172.16/12, 192.168/16, fc00::/7) direct in
+    /// every policy. Loopback and link-local ranges are always direct.
+    pub lan_direct: bool,
     /// Working directory the kernel runs in; relative `rule_set` paths resolve
     /// against it.
     pub data_dir: String,
 }
 
 impl SessionPlan {
+    /// Destinations that can never be reached through the node: this machine's
+    /// loopback and link-local addresses, plus the node itself when it is an
+    /// IP literal. They bypass the node in every policy, including Global.
+    pub(crate) fn loopback_cidrs(&self) -> Vec<String> {
+        let mut cidrs: Vec<String> = singport_domain::FIXED_DIRECT_CIDRS
+            .iter()
+            .map(|cidr| (*cidr).to_owned())
+            .collect();
+        if let Ok(ip) = self.profile.address.parse::<std::net::IpAddr>() {
+            cidrs.push(match ip {
+                std::net::IpAddr::V4(ip) => format!("{ip}/32"),
+                std::net::IpAddr::V6(ip) => format!("{ip}/128"),
+            });
+        }
+        cidrs
+    }
+
+    /// The route rules that keep infrastructure destinations direct, shared by
+    /// every emitter so the exception set cannot drift between cores. Empty in
+    /// the Direct policy, where nothing can reach the node anyway.
+    pub(crate) fn infrastructure_rules(&self) -> Vec<(Vec<String>, &'static str)> {
+        let mut rules = Vec::new();
+        if self.policy != RoutingMode::Direct {
+            rules.push((self.loopback_cidrs(), "direct"));
+            if self.lan_direct {
+                rules.push((
+                    singport_domain::LAN_DIRECT_CIDRS
+                        .iter()
+                        .map(|cidr| (*cidr).to_owned())
+                        .collect(),
+                    "direct",
+                ));
+            }
+        }
+        rules
+    }
     pub fn check(&self) -> Result<(), super::ConfigError> {
         if self.inbound.port == 0 {
             return Err(super::ConfigError::InvalidPlan("inbound port is 0".into()));
@@ -164,42 +231,67 @@ impl SessionPlan {
                 "inbound and control API share a port".into(),
             ));
         }
-        if let Some(http_port) = self.inbound.http_port {
-            if http_port == self.inbound.port || http_port == self.api.port {
-                return Err(super::ConfigError::InvalidPlan(
-                    "http and socks ports collide".into(),
-                ));
-            }
-        }
         if self.inbound.listen != "127.0.0.1" {
             return Err(super::ConfigError::InvalidPlan(
                 "the unauthenticated listener must use IPv4 loopback".into(),
             ));
         }
+        if let Some((port, password)) = &self.inbound.probe
+            && (*port == 0
+                || password.len() < 24
+                || [self.inbound.port, self.api.port].contains(port))
+        {
+            return Err(super::ConfigError::InvalidPlan(
+                "invalid authenticated probe listener".into(),
+            ));
+        }
+        if let Some((port, password)) = &self.inbound.bridge
+            && (self.policy != RoutingMode::Rule
+                || *port < 1024
+                || password.len() != 32
+                || !password.bytes().all(|b| b.is_ascii_hexdigit())
+                || [self.inbound.port, self.api.port].contains(port)
+                || self
+                    .inbound
+                    .probe
+                    .as_ref()
+                    .is_some_and(|(other, _)| other == port)
+                || !self.inbound.forwards.is_empty())
+        {
+            return Err(super::ConfigError::InvalidPlan(
+                "invalid authenticated TUN handoff".into(),
+            ));
+        }
+        let reserved = [
+            Some(self.inbound.port),
+            Some(self.api.port),
+            self.inbound.probe.as_ref().map(|(port, _)| *port),
+            self.inbound.lan.as_ref().map(|lan| lan.socks_port),
+        ];
+        singport_domain::forwarding::validate_rules(
+            &self.inbound.forwards,
+            reserved.into_iter().flatten(),
+        )
+        .map_err(super::ConfigError::InvalidPlan)?;
         if let Some(lan) = &self.inbound.lan {
             let reserved = [
                 Some(self.inbound.port),
-                self.inbound.http_port,
                 Some(self.api.port),
+                self.inbound.probe.as_ref().map(|(port, _)| *port),
+                self.inbound.bridge.as_ref().map(|(port, _)| *port),
             ];
             if !lan.address.is_private()
                 || lan.password.len() < 24
                 || [lan.socks_port, lan.http_port]
                     .iter()
                     .any(|port| *port < 1024 || reserved.contains(&Some(*port)))
-                || (self.inbound.http_port.is_some() && lan.socks_port == lan.http_port)
-                || (self.inbound.http_port.is_none() && lan.socks_port != lan.http_port)
+                // The LAN listener is mixed: one port serves both protocols.
+                || lan.socks_port != lan.http_port
             {
                 return Err(super::ConfigError::InvalidPlan(
                     "invalid authenticated LAN listener".into(),
                 ));
             }
-        }
-        if self.tun.is_some() && self.inbound.http_port.is_some() {
-            // Not fatal, but TUN only needs the mixed inbound; keep the plan honest.
-            return Err(super::ConfigError::InvalidPlan(
-                "TUN mode does not need a separate HTTP inbound".into(),
-            ));
         }
         self.profile.validate().map_err(|error| {
             super::ConfigError::InvalidPlan(format!(

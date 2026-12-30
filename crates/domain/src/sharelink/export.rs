@@ -89,6 +89,23 @@ pub fn export_share_link(profile: &Profile) -> Option<String> {
                 pct_encode(remark)
             )
         }
+        Protocol::Naive(auth) => {
+            let scheme = if auth.quic {
+                "naive+quic"
+            } else {
+                "naive+https"
+            };
+            let sni = profile.tls.as_ref()?.server_name(&profile.address);
+            format!(
+                "{scheme}://{}:{}@{}:{}?sni={}#{}",
+                pct_encode(&auth.username),
+                pct_encode(auth.password.expose()),
+                host_for_uri(&profile.address),
+                profile.port,
+                pct_encode(&sni),
+                pct_encode(remark)
+            )
+        }
         Protocol::Http { username, password } => {
             let auth = username
                 .as_ref()
@@ -279,8 +296,15 @@ fn transport_query(profile: &Profile, params: &mut Vec<(String, String)>) -> Opt
         Transport::Mkcp { .. } => {
             params.push(("type".into(), "kcp".into()));
         }
-        Transport::Quic { .. } => {
+        Transport::Quic {
+            security,
+            key,
+            header,
+        } => {
             params.push(("type".into(), "quic".into()));
+            params.push(("quicSecurity".into(), security.as_str().into()));
+            params.push(("key".into(), key.expose().into()));
+            params.push(("headerType".into(), header.clone()));
         }
     }
     Some(())
@@ -322,6 +346,15 @@ fn apply_transport_json(profile: &Profile, object: &mut Value) -> Option<Value> 
     let map = object.as_object_mut()?;
     match &profile.transport {
         Transport::Raw => {}
+        Transport::Quic {
+            security,
+            key,
+            header,
+        } => {
+            map.insert("host".into(), json!(security.as_str()));
+            map.insert("path".into(), json!(key.expose()));
+            map.insert("type".into(), json!(header));
+        }
         Transport::Ws { path, host, .. } => {
             map.insert("path".into(), json!(path));
             map.insert("host".into(), json!(host.clone().unwrap_or_default()));
@@ -352,6 +385,46 @@ mod tests {
         .expect("parse");
         profile.remark = "Tokyo".into();
         profile
+    }
+
+    #[test]
+    fn naive_links_keep_sni_credentials_and_mode() {
+        for scheme in ["naive+https", "naive+quic"] {
+            let link =
+                format!("{scheme}://a%40b:p%3A%40%25@127.0.0.1:443?sni=naive.example.com#demo");
+            let profile = parse_share_link(&link).unwrap();
+            let exported = export_share_link(&profile).unwrap();
+            assert!(exported.starts_with(scheme));
+            let parsed = parse_share_link(&exported).unwrap();
+            assert_eq!(
+                profile.canonical_connection(),
+                parsed.canonical_connection()
+            );
+        }
+        assert!(parse_share_link("naive+tcp://a:b@example.com:443").is_err());
+        assert!(parse_share_link("naive+https://a:b@example.com:443?security=none").is_err());
+    }
+
+    #[test]
+    fn quic_round_trip_preserves_security_key_header_and_sni() {
+        for scheme in ["vmess", "vless"] {
+            let link = format!(
+                "{scheme}://11111111-1111-4111-8111-111111111111@example.com:443?type=quic&security=tls"
+            );
+            for params in [
+                "&quicSecurity=none",
+                "&quicSecurity=aes-128-gcm&key=a%2Fb&headerType=srtp",
+            ] {
+                let node = parse_share_link(&format!("{link}{params}")).unwrap();
+                let parsed = parse_share_link(&export_share_link(&node).unwrap()).unwrap();
+                assert_eq!(node.transport, parsed.transport);
+                assert_eq!(
+                    parsed.tls.unwrap().server_name(&parsed.address),
+                    "example.com"
+                );
+            }
+            assert!(parse_share_link(&format!("{link}&quicSecurity=unknown")).is_err());
+        }
     }
 
     #[test]

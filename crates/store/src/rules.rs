@@ -7,8 +7,8 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
+use singport_domain::RuleApplication;
 use uuid::Uuid;
-use v2rayr_domain::RuleApplication;
 
 use crate::profiles::{ts_from_str, ts_to_str};
 use crate::{Database, StoreError};
@@ -42,8 +42,8 @@ impl RuleKind {
             "domain-suffix" => Self::DomainSuffix,
             "ip-cidr" => Self::IpCidr,
             "process" => Self::Process,
-            "geo-ip" => Self::GeoIp,
-            "geo-site" => Self::GeoSite,
+            "geo-ip" | "geoip" => Self::GeoIp,
+            "geo-site" | "geosite" => Self::GeoSite,
             _ => return None,
         })
     }
@@ -100,7 +100,7 @@ fn row_to_rule(row: &Row<'_>) -> rusqlite::Result<RuleRow> {
             0,
             rusqlite::types::Type::Text,
             Box::new(StoreError::Domain(
-                v2rayr_domain::DomainError::new(v2rayr_domain::ErrorCode::Storage)
+                singport_domain::DomainError::new(singport_domain::ErrorCode::Storage)
                     .with_detail(detail),
             )),
         )
@@ -271,6 +271,35 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_migration_batch_rolls_back_all_rows_and_can_retry() {
+        let db = Database::open_in_memory().unwrap();
+        let batch = ["one.example", "two.example"].map(|value| {
+            (
+                RuleKind::DomainSuffix,
+                value.to_owned(),
+                RuleAction::Direct,
+                true,
+                vec![],
+            )
+        });
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER stop_second BEFORE INSERT ON rules
+          WHEN NEW.value = 'two.example' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            )
+            .unwrap();
+        assert!(db.merge_backup_rules(&batch, || Ok(())).is_err());
+        assert!(db.list_rules().unwrap().is_empty());
+        db.conn()
+            .execute_batch("DROP TRIGGER stop_second; PRAGMA query_only = ON;")
+            .unwrap();
+        assert!(db.merge_backup_rules(&batch, || Ok(())).is_err());
+        db.conn().execute_batch("PRAGMA query_only = OFF;").unwrap();
+        assert_eq!(db.merge_backup_rules(&batch, || Ok(())).unwrap(), 2);
+        assert_eq!(db.merge_backup_rules(&batch, || Ok(())).unwrap(), 0);
+    }
 
     #[test]
     fn rules_keep_insertion_order() {

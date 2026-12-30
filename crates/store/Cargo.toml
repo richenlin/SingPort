@@ -1,5 +1,5 @@
 [package]
-name = "v2rayr-store"
+name = "singport-store"
 description = "SQLite persistence for profiles, subscriptions, rules and traffic samples"
 version.workspace = true
 edition.workspace = true
@@ -25,4 +25,4 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
-v2rayr-domain = { path = "../domain" }
+singport-domain = { path = "../domain" }

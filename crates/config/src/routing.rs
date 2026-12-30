@@ -6,7 +6,14 @@ pub fn deduplicate(rules: impl IntoIterator<Item = CustomRule>) -> Vec<CustomRul
     let mut seen = HashSet::new();
     rules
         .into_iter()
-        .filter(|rule| seen.insert((rule.kind, rule.value.clone())))
+        .filter(|rule| {
+            seen.insert((
+                rule.kind,
+                rule.value.clone(),
+                rule.applications.clone(),
+                rule.process_names.clone(),
+            ))
+        })
         .collect()
 }
 
@@ -50,16 +57,21 @@ fn suffixes(domain: &str) -> impl Iterator<Item = &str> {
 
 /// Merge only adjacent equal-kind/equal-action domain predicates. Native
 /// engines index the resulting domain arrays; unrelated priorities stay put.
+/// A rule with an application limit carries its own condition and never joins
+/// a batch: merging it would either drop the limit or apply it to the others.
 pub(crate) fn batches(rules: &[CustomRule]) -> Vec<&[CustomRule]> {
     let mut result = Vec::new();
     let mut start = 0;
     while start < rules.len() {
         let first = &rules[start];
         let mut end = start + 1;
-        if matches!(first.kind, RuleKind::Domain | RuleKind::DomainSuffix) {
+        if matches!(first.kind, RuleKind::Domain | RuleKind::DomainSuffix)
+            && !first.has_application_limit()
+        {
             while end < rules.len()
                 && rules[end].kind == first.kind
                 && rules[end].action == first.action
+                && !rules[end].has_application_limit()
             {
                 end += 1;
             }
@@ -76,6 +88,8 @@ mod tests {
     use crate::RuleAction::*;
     fn rule(value: &str, action: crate::RuleAction) -> CustomRule {
         CustomRule {
+            applications: Vec::new(),
+            process_names: Vec::new(),
             kind: RuleKind::DomainSuffix,
             value: value.into(),
             action,
@@ -123,6 +137,8 @@ mod tests {
             rule("c.com", Direct),
         ];
         rules.push(CustomRule {
+            applications: Vec::new(),
+            process_names: Vec::new(),
             kind: RuleKind::Domain,
             value: "d.com".into(),
             action: Direct,

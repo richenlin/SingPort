@@ -56,7 +56,7 @@ fn row_to_subscription(row: &Row<'_>) -> rusqlite::Result<StoredSubscription> {
             0,
             rusqlite::types::Type::Text,
             Box::new(StoreError::Domain(
-                v2rayr_domain::DomainError::new(v2rayr_domain::ErrorCode::Storage)
+                singport_domain::DomainError::new(singport_domain::ErrorCode::Storage)
                     .with_detail(detail),
             )),
         )
@@ -94,7 +94,7 @@ impl Database {
             .optional()?;
         if let Some(id) = existing {
             return Err(StoreError::Domain(
-                v2rayr_domain::DomainError::new(v2rayr_domain::ErrorCode::DuplicateNode)
+                singport_domain::DomainError::new(singport_domain::ErrorCode::DuplicateNode)
                     .with_detail(id),
             ));
         }
@@ -340,8 +340,8 @@ mod tests {
     fn deleting_a_subscription_cascades_to_its_nodes() {
         use crate::profiles::ProfileUpsert;
         use crate::secret::PlaintextSealer;
-        use v2rayr_domain::fingerprint::fingerprint;
-        use v2rayr_domain::{Profile, Protocol, Secret};
+        use singport_domain::fingerprint::fingerprint;
+        use singport_domain::{Profile, Protocol, Secret};
 
         let db = Database::open_in_memory().expect("db");
         let sealer = PlaintextSealer;

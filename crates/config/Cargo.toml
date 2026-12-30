@@ -1,6 +1,6 @@
 [package]
-name = "v2rayr-config"
-description = "Strongly typed sing-box / Xray / mihomo config emission"
+name = "singport-config"
+description = "Strongly typed sing-box config emission"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 url.workspace = true
-v2rayr-domain = { path = "../domain" }
+singport-domain = { path = "../domain" }

@@ -15,11 +15,14 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use v2rayr_domain::base64 as domain_base64;
+use singport_domain::base64 as domain_base64;
 
 use crate::StoreError;
 
-const PLAINTEXT_PREFIX: &str = "v2rayr:plain:";
+const PLAINTEXT_PREFIX: &str = "singport:plain:";
+/// Databases written before the 0.2.0 rename (v2rayR) seal their payloads
+/// with this prefix. It is still read, never written.
+const LEGACY_PLAINTEXT_PREFIX: &str = "v2rayr:plain:";
 
 pub trait Sealer: Send + Sync {
     fn seal(&self, plaintext: &str) -> Result<String, StoreError>;
@@ -42,19 +45,22 @@ impl Sealer for PlaintextSealer {
     }
 
     fn open(&self, sealed: &str) -> Result<String, StoreError> {
-        let body = sealed.strip_prefix(PLAINTEXT_PREFIX).ok_or_else(|| {
-            StoreError::Domain(v2rayr_domain::DomainError::new(
-                v2rayr_domain::ErrorCode::Storage,
-            ))
-        })?;
+        let body = sealed
+            .strip_prefix(PLAINTEXT_PREFIX)
+            .or_else(|| sealed.strip_prefix(LEGACY_PLAINTEXT_PREFIX))
+            .ok_or_else(|| {
+                StoreError::Domain(singport_domain::DomainError::new(
+                    singport_domain::ErrorCode::Storage,
+                ))
+            })?;
         let bytes = domain_base64::decode(body).ok_or_else(|| {
-            StoreError::Domain(v2rayr_domain::DomainError::new(
-                v2rayr_domain::ErrorCode::Storage,
+            StoreError::Domain(singport_domain::DomainError::new(
+                singport_domain::ErrorCode::Storage,
             ))
         })?;
         String::from_utf8(bytes).map_err(|_| {
-            StoreError::Domain(v2rayr_domain::DomainError::new(
-                v2rayr_domain::ErrorCode::Storage,
+            StoreError::Domain(singport_domain::DomainError::new(
+                singport_domain::ErrorCode::Storage,
             ))
         })
     }
@@ -91,7 +97,9 @@ mod sealed {
 
     use super::*;
 
-    const PREFIX: &str = "v2rayr:gcm:";
+    const PREFIX: &str = "singport:gcm:";
+    /// Payloads sealed before the 0.2.0 rename use this prefix; read-only.
+    const LEGACY_PREFIX: &str = "v2rayr:gcm:";
 
     pub struct AesGcmSealer {
         key: LessSafeKey,
@@ -145,6 +153,7 @@ mod sealed {
         fn open(&self, sealed: &str) -> Result<String, StoreError> {
             let body = sealed
                 .strip_prefix(PREFIX)
+                .or_else(|| sealed.strip_prefix(LEGACY_PREFIX))
                 .ok_or_else(|| StoreError::Io(std::io::Error::other("unknown sealing scheme")))?;
             let bytes = URL_SAFE_NO_PAD
                 .decode(body)
@@ -189,7 +198,26 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_sealer_reads_the_pre_rename_prefix() {
+        let legacy = format!(
+            "v2rayr:plain:{}",
+            URL_SAFE_NO_PAD.encode(r#"{"password":"hunter2"}"#)
+        );
+        assert_eq!(
+            PlaintextSealer.open(&legacy).expect("legacy open"),
+            r#"{"password":"hunter2"}"#
+        );
+        // New writes use the new prefix, not the legacy one.
+        assert!(
+            PlaintextSealer
+                .seal("x")
+                .unwrap()
+                .starts_with("singport:plain:")
+        );
+    }
+
+    #[test]
     fn unknown_scheme_is_rejected() {
-        assert!(PlaintextSealer.open("v2rayr:gcm:AAAA").is_err());
+        assert!(PlaintextSealer.open("singport:gcm:AAAA").is_err());
     }
 }
