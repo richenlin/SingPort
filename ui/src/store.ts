@@ -99,6 +99,8 @@ interface State {
   updateRule: (id: string, kind: string, value: string, action: string, applications: RuleApplication[]) => Promise<boolean>;
   toggleRule: (id: string, enabled: boolean) => Promise<void>;
   removeRule: (id: string) => Promise<void>;
+  deployingTun: boolean;
+  deployTun: () => Promise<boolean>;
   probeCores: () => Promise<void>;
   installCore: (kind: CoreKind) => Promise<boolean>;
   resetSettings: () => Promise<boolean>;
@@ -567,11 +569,32 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  deployingTun: false,
+  deployTun: async () => {
+    const connection = get().snapshot?.connection;
+    if (!connection || get().deployingTun || get().busy || isPreview ||
+      connection.phase === "connecting" || connection.phase === "disconnecting" ||
+      (connection.phase === "connected" && connection.mode === "tun")) return false;
+    set({ deployingTun: true });
+    try {
+      await api.deployTun();
+      get().toast("ok", translate(get().lang, "maintenance.tunDeployed"));
+      return true;
+    } catch (error) {
+      get().toast("danger", translate(get().lang, "maintenance.failed"), problemTextSafe(get().lang, toProblem(error)));
+      return false;
+    } finally {
+      await get().probeCores();
+      set({ deployingTun: false });
+    }
+  },
+
   probeCores: async () => {
     try {
       const cores = await api.cores();
+      const { tunAvailable, tunRuleRouting } = await api.snapshot();
       const snapshot = get().snapshot;
-      if (snapshot) set({ snapshot: { ...snapshot, cores } });
+      if (snapshot) set({ snapshot: { ...snapshot, cores, tunAvailable, tunRuleRouting } });
     } catch (error) {
       const problem = toProblem(error) as Problem;
       get().toast("danger", translate(get().lang, "settings.cores.probe"), problemTextSafe(get().lang, problem));

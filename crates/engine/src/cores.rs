@@ -120,8 +120,14 @@ pub async fn probe(kind: CoreKind, program: &Path) -> Result<CoreProbe, EngineEr
             message: if stderr.is_empty() { stdout } else { stderr },
         });
     }
-    let version = parse_version(&stdout)
-        .or_else(|| parse_version(&stderr))
+    let version = stdout
+        .lines()
+        .chain(stderr.lines())
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("sing-box version ")
+                .and_then(parse_version)
+        })
         .map(str::to_owned);
     Ok(CoreProbe {
         kind,

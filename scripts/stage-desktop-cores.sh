@@ -26,6 +26,7 @@ download() {
 download
 install -m 0755 "$work/sing-box/data/cores/sing-box$ext" "$stage/singport-core-sing-box-$triple$ext"
 cp "$work/sing-box/data/cores/sing-box-LICENSE" "$stage/licenses/"
+cargo build --locked --release -p singport-helper
 if [[ "$triple" == *-pc-windows-msvc ]]; then
   install -m 0644 "$work/sing-box/data/cores/libcronet.dll" "$stage/libcronet.dll"
   case "$triple" in
@@ -40,7 +41,6 @@ if [[ "$triple" == *-pc-windows-msvc ]]; then
   mkdir -p "$stage/windows-tun"
   unzip -p "$wintun_zip" "wintun/bin/$wintun_arch/wintun.dll" > "$stage/windows-tun/wintun.dll"
   unzip -p "$wintun_zip" wintun/LICENSE.txt > "$stage/windows-tun/Wintun-LICENSE.txt"
-  cargo build --locked --release -p singport-helper
   install -m 0755 target/release/singport-helper.exe "$stage/windows-tun/singport-helper.exe"
   install -m 0755 "$work/sing-box/data/cores/sing-box.exe" "$stage/windows-tun/sing-box.exe"
   helper_version=$(./target/release/singport-helper.exe --version | tr -d '\r')
@@ -49,6 +49,8 @@ if [[ "$triple" == *-pc-windows-msvc ]]; then
     printf '%s\n' "$helper_version"
     sha256sum --binary singport-helper.exe sing-box.exe wintun.dll
   ) > "$stage/windows-tun/bundle-v2.sha256"
+else
+  install -m 0755 target/release/singport-helper "$stage/singport-helper"
 fi
 rm -rf -- apps/desktop/embedded-cores
 mv "$stage" apps/desktop/embedded-cores

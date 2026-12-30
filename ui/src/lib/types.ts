@@ -106,6 +106,7 @@ export interface ConnectionState {
   inboundPort?: number;
   apiPort?: number;
   nodeProbe?: NodeProbe;
+  health?: HealthView;
   startedAt?: string;
   takeoverApplied: boolean;
   lan?: { address: string; socksPort: number; httpPort: number };
@@ -184,7 +185,20 @@ export interface PortForwarding {
   rules: ForwardRule[];
 }
 
+export interface HealthView {
+  state: "healthy" | "degraded" | "recovering" | "unavailable" | "disabled" | "offline" | "stale";
+  failures: number;
+  checked?: string | null;
+  lastSuccess?: string | null;
+  nextSecs: number;
+  reason: string;
+  ingress?: boolean | null;
+  action: string;
+}
+
 export interface AdvancedSettings {
+  continuousProbe: boolean;
+  autoRecover: boolean;
   portForwarding: PortForwarding;
   logLevel: LogLevel;
   tunMtu: number;
@@ -297,6 +311,7 @@ export const emptyTraffic: TrafficView = {
  * rule are combined with "or".
  */
 export interface RuleApplication {
+  bundle?: string;
   path?: string;
   name?: string;
 }

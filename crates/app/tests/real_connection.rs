@@ -57,6 +57,7 @@ impl SystemProxy for FixtureProxy {
 async fn start_vless_remote(
     sing_box: &PathBuf,
     redirect_port: u16,
+    wss_port: Option<u16>,
 ) -> (tempfile::TempDir, u16, uuid::Uuid, KernelProcess) {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let server_port = free.local_addr().unwrap().port();
@@ -72,7 +73,9 @@ async fn start_vless_remote(
                 "listen_port":server_port,
                 "users":[{"name":"u","uuid":id}]}],
             "outbounds":[{"type":"direct","tag":"direct"}],
-            "route":{"rules":[{"inbound":["vless-in"],
+            "route":{"rules":[{"inbound":["vless-in"],"port":4443,
+                "override_address":"127.0.0.1","override_port":wss_port.unwrap_or(redirect_port),"outbound":"direct"},
+                {"inbound":["vless-in"],
                 "override_address":"127.0.0.1","override_port":redirect_port,
                 "outbound":"direct"}],
                 "final":"direct"}
@@ -112,6 +115,15 @@ async fn verifies_vless_and_restores_previous_session_and_journal() {
     let temp = tempfile::tempdir().unwrap();
     let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_port = backend.local_addr().unwrap().port();
+    let wss_port = std::env::var("SINGPORT_TEST_WSS")
+        .is_ok_and(|s| s == "1")
+        .then(|| {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        });
     let hits = Arc::new(AtomicUsize::new(0));
     let backend_task = {
         let hits = hits.clone();
@@ -132,7 +144,7 @@ async fn verifies_vless_and_restores_previous_session_and_journal() {
         })
     };
     let (_remote_dir, server_port, id, mut server) =
-        start_vless_remote(&server_sing_box, backend_port).await;
+        start_vless_remote(&server_sing_box, backend_port, wss_port).await;
 
     let proxy = Arc::new(FixtureProxy::default());
     let paths = AppPaths::new(temp.path().join("client"));
@@ -164,6 +176,7 @@ async fn verifies_vless_and_restores_previous_session_and_journal() {
     ));
     let request = ConnectionRequest {
         profile_id: working,
+        allow_tun_global_fallback: false,
         mode: TakeoverMode::SystemProxy,
         policy: RoutingPolicy::Global,
     };
@@ -185,7 +198,26 @@ async fn verifies_vless_and_restores_previous_session_and_journal() {
     assert!(snapshot.connection.takeover_applied);
     assert!(hits.load(Ordering::SeqCst) > 0);
     assert!(paths.takeover_snapshot().exists());
+    // Simulate an outstanding OS approval without invoking a privileged
+    // installer. A switch must fail before stopping the working system proxy.
+    let installing = app.tun_install_guard().await.unwrap();
+    assert!(app.component_guard(true).await.is_err());
+    let switching = app.connect(ConnectionRequest {
+        mode: TakeoverMode::Tun,
+        ..request.clone()
+    });
+    let err = tokio::time::timeout(Duration::from_secs(2), switching)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.detail.unwrap().contains("正在安装 TUN"));
     verify_traffic(&app, snapshot.connection.inbound_port.unwrap()).await;
+    let current = app.snapshot().unwrap().connection;
+    assert_eq!(current.mode, TakeoverMode::SystemProxy);
+    assert_eq!(current.started_at, snapshot.connection.started_at);
+    assert_eq!(current.inbound_port, snapshot.connection.inbound_port);
+    assert_eq!(proxy.applies.load(Ordering::SeqCst), 1);
+    drop(installing);
 
     assert!(app.switch(bad).await.is_err());
     assert_eq!(app.snapshot().unwrap().connection.profile_id, Some(working));
@@ -258,6 +290,85 @@ async fn verifies_vless_and_restores_previous_session_and_journal() {
         .await
         .unwrap();
     assert!(!manual.connection.takeover_applied);
+    let monitor = tokio::spawn(app.clone().run_monitor());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(health) = app.snapshot().unwrap().connection.health {
+                assert_eq!(health.state, "healthy");
+                assert_eq!(health.ingress, Some(true));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if let Some(port) = wss_port {
+        let mixed = manual.connection.inbound_port.unwrap();
+        let wss = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/wss_loopback.py"
+                ))
+                .args([mixed.to_string(), port.to_string()])
+                .status()
+                .unwrap()
+        });
+        let mut observed = false;
+        for _ in 0..60 {
+            if wss.is_finished() {
+                break;
+            }
+            let live = app.network_diagnostics(false).await;
+            if live["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["outbound"] == "proxy")
+            {
+                observed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(wss.await.unwrap().success());
+        assert!(observed, "the running kernel must report a proxy chain");
+        assert_eq!(
+            manual.connection.started_at,
+            app.snapshot().unwrap().connection.started_at
+        );
+    }
+    let report = app.network_diagnostics(true).await;
+    assert_eq!(report["available"], true);
+    assert_eq!(report["listener"], true);
+    assert!(report["policyTest"].as_str().unwrap().ends_with(" ms"));
+    assert!(!report["history"].to_string().contains("198.51.100"));
+    assert!(!report["history"].to_string().contains(&id.to_string()));
+    let mut advanced = app.settings().advanced;
+    advanced.continuous_probe = false;
+    let updated = app
+        .save_settings_and_apply(&[singport_ipc::SettingsPatch {
+            group: singport_ipc::SettingsGroupId::Advanced,
+            values: serde_json::to_value(&advanced).unwrap(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manual.connection.started_at, updated.connection.started_at);
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(
+        app.snapshot().unwrap().connection.health.unwrap().state,
+        "disabled"
+    );
+    monitor.abort();
+    let _ = monitor.await;
+    advanced.continuous_probe = true;
+    app.save_settings_and_apply(&[singport_ipc::SettingsPatch {
+        group: singport_ipc::SettingsGroupId::Advanced,
+        values: serde_json::to_value(advanced).unwrap(),
+    }])
+    .await
+    .unwrap();
     app.disconnect().await.unwrap();
     if let Ok(address) = std::env::var("SINGPORT_TEST_LAN_BIND") {
         let mut inbound = app.settings().inbound;

@@ -1,4 +1,4 @@
-import { api } from "../lib/api";
+import { api, isPreview, previewTun, toProblem } from "../lib/api";
 import { useMemo, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
@@ -157,12 +157,11 @@ export function ConnectionPage() {
   const navigate = useStore((state) => state.navigate);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [deployingTun, setDeployingTun] = useState(false);
-  const [tunDeployError, setTunDeployError] = useState("");
+  const deployingTun = useStore(state => state.deployingTun);
+  const deployTun = useStore(state => state.deployTun);
   const pendingTun = useStore((state) => state.pendingTun);
   const dismissTunFallback = useStore((state) => state.dismissTunFallback);
   const toast = useStore((state) => state.toast);
-  const refresh = useStore((state) => state.refresh);
 
   const nodes = snapshot?.nodes ?? [];
   const pendingNode = pendingTun && nodes.find((node) => node.id === pendingTun.profileId);
@@ -183,6 +182,8 @@ export function ConnectionPage() {
   const policyValue = policyOptions.includes(policy) ? policy : undefined;
   const connectMode: TakeoverMode = mode === "system-proxy" && !systemProxyAvailable ? "manual" : mode;
 
+  const [preflight, setPreflight] = useState<string>();
+  const [checking, setChecking] = useState(false);
   const selected = useMemo(() => {
     if (connection?.profileId) return nodes.find((node) => node.id === connection.profileId);
     return nodes.find((node) => node.favorite) ?? nodes[0];
@@ -200,23 +201,13 @@ export function ConnectionPage() {
     return <div className="page" />;
   }
 
-  const isBusy = deployingTun || phase === "connecting" || phase === "disconnecting" || busy !== null;
-
-  const deployTun = async () => {
-    setDeployingTun(true);
-    setTunDeployError("");
-    try {
-      await api.deployTun();
-      await refresh();
+  const isBusy = phase === "connecting" || phase === "disconnecting" || busy !== null;
+  const installTun = async () => {
+    const installed = await deployTun();
+    // Only the offline quick action may preselect TUN. An online repair
+    // must never change the route, even if the user disconnected meanwhile.
+    if (installed && phase === "disconnected" && useStore.getState().snapshot?.connection.phase === "disconnected") {
       await setMode("tun");
-    } catch (error) {
-      const detail =
-        error && typeof error === "object" && "detail" in error && typeof (error as { detail?: unknown }).detail === "string"
-          ? (error as { detail: string }).detail
-          : String(error);
-      setTunDeployError(detail);
-    } finally {
-      setDeployingTun(false);
     }
   };
 
@@ -242,8 +233,10 @@ export function ConnectionPage() {
       ? t("connection.failedTunSub")
       : phaseSub(t, phase, mode, connection.policy, connection.inboundPort);
   const tunFallbackOffer = mode === "tun" && policy === "rule" && phase === "failed" && typeof issue !== "string" && issue?.code === "tun_rules_unsupported";
-  const probeIssue = phase === "connected" && connection.nodeProbe?.status === "unavailable"
-    ? connection.nodeProbe.detail : undefined;
+  const health = phase === "connected" ? connection.health : undefined;
+  const probeIssue = health ? (["degraded", "unavailable"].includes(health.state)
+    ? [health.reason, health.action && t("health." + health.action)].filter(Boolean).join(" · ") : undefined)
+    : phase === "connected" && connection.nodeProbe?.status === "unavailable" ? connection.nodeProbe.detail : undefined;
   const issueText = typeof issue === "string" ? issue : issue?.detail ?? (issue ? t(issue.key) : undefined);
   const requiredCore = phase === "failed" && typeof issue !== "string" && issue?.code === "core_missing"
     ? issue.requiredCore : undefined;
@@ -273,13 +266,20 @@ export function ConnectionPage() {
 
   return (
     <>
+      {preflight && <Modal title={t("health.preflight")} onClose={() => setPreflight(undefined)}><p>{preflight}</p></Modal>}
       <div className="page connection-page" data-extra={!!(connection.lan || issueText || probeIssue || connection.routingWarnings?.length || (tunSupported && !tunAvailable))}>
         <section className="status-card" aria-live="polite">
           <Motif />
           <div className="status-eyebrow">01 / CONNECTION</div>
           <h2 className="status-headline">
             {headline}
-            {phase === "connected" && connection.nodeProbe ? (
+            {health ? (
+              <span className="badge" style={{ marginLeft: 12, verticalAlign: "middle" }}
+                title={[health.checked && new Date(health.checked).toLocaleString(), health.reason].filter(Boolean).join(" · ")}
+                data-tone={health.state === "healthy" ? "ok" : health.state === "unavailable" ? "danger" : "warn"}>
+                {health.state === "healthy" ? t("connection.probe.ok", { ms: connection.nodeProbe?.latencyMs ?? 0 }) : t("health." + health.state)}
+              </span>
+            ) : phase === "connected" && connection.nodeProbe ? (
               connection.nodeProbe.status === "ok" ? (
                 <span className="badge" data-tone="ok" style={{ marginLeft: 12, verticalAlign: "middle" }}>
                   {t("connection.probe.ok", { ms: connection.nodeProbe.latencyMs ?? 0 })}
@@ -324,6 +324,17 @@ export function ConnectionPage() {
                 {phase === "connecting" || busy === "install-core" ? <Icon name="refresh" size={15} className="spin" /> : null}
                 {primary.label}
               </button>
+              {!isPreview && mode === "tun" && policyValue === "rule" && phase !== "connected" && selected && tunAvailable && (
+                <button type="button" className="btn btn-outline btn-sm" disabled={checking || isBusy} onClick={async () => {
+                  setChecking(true);
+                  try {
+                    const info = await previewTun(selected.id);
+                    setPreflight([selected.remark, t("health.summary", { ...info, warnings: "", fallback: "" }),
+                      info.fallback && t("health.fallback"), ...info.warnings].filter(Boolean).join(" · "));
+                  } catch (e) { setPreflight(toProblem(e).detail || t("maintenance.failed")); }
+                  finally { setChecking(false); }
+                }}>{t(checking ? "common.loading" : "health.preflight")}</button>
+              )}
               {tunFallbackOffer && selected ? (
                 <button
                   type="button"
@@ -343,7 +354,7 @@ export function ConnectionPage() {
               <select className="control" aria-labelledby="access-label" title={t(`connection.scope.${connectMode}`)}
                 value={connectMode} disabled={isBusy} onChange={e => void setMode(e.target.value as TakeoverMode)}>
                 {modeOptions.map(option => (
-                  <option key={option} value={option} disabled={option === "tun" && !tunAvailable}>
+                  <option key={option} value={option} disabled={option === "tun" && (!tunAvailable || deployingTun)}>
                     {t(`connection.mode.${option === "system-proxy" ? "system" : option}`)}
                   </option>
                 ))}
@@ -364,20 +375,17 @@ export function ConnectionPage() {
           </div>
           {!policyValue && <p className="field-hint">{t("connection.effect.unavailable")}</p>}
           {!systemProxyAvailable ? <p className="field-hint">{t("connection.mode.systemUnavailable")}</p> : null}
-          {tunSupported && !tunAvailable ? <p className="field-hint">{t("connection.mode.tunUnavailable")}</p> : null}
-          {tunSupported && !tunAvailable && snapshot.tunDeployable ? (
+          {tunSupported && !tunAvailable && (
             <div style={{ marginTop: 8, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn btn-outline btn-sm"
-                disabled={isBusy || api.kind === "mock"}
-                onClick={() => void deployTun()}
-              >
-                {deployingTun ? t("connection.mode.tunDeploying") : t("connection.mode.tunDeploy")}
-              </button>
-              {tunDeployError ? <p className="field-hint" role="alert">{tunDeployError}</p> : null}
+              <span className="field-hint">{t("connection.mode.tunUnavailable")}</span>
+              {snapshot.tunDeployable && !(phase === "connected" && mode === "tun") && (
+                <button type="button" className="btn btn-outline btn-sm"
+                  disabled={isBusy || deployingTun || api.kind === "mock"} onClick={() => void installTun()}>
+                  {t(deployingTun ? "connection.mode.tunDeploying" : "connection.mode.tunDeploy")}
+                </button>
+              )}
             </div>
-          ) : null}
+          )}
           {phase === "connected" && connection.requestedPolicy && connection.requestedPolicy !== connection.policy ? (
             <p className="field-hint">
               {t("connection.policy.actual", {

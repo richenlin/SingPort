@@ -350,6 +350,8 @@ const defaultSettings = (): SettingsView => ({
   },
   appearance: { theme: "system", language: "system", compact: false, reduceMotion: false },
   advanced: {
+    continuousProbe: true,
+    autoRecover: false,
     portForwarding: { enabled: false, rules: [] },
     logLevel: "warn",
     tunMtu: 1500,
@@ -1083,4 +1085,27 @@ export { toProblem };
 export function resetPreviewData(): void {
   removeStorage(STORAGE_KEY);
   window.location.reload();
+}
+
+export interface NetworkReport {
+  history: { events: unknown[]; dropped: number };
+  routes: { process: string; host: string; network: string; rule: string; expected: string; outbound: string }[];
+  pending?: { process: string; mixed: number; pending: number }[] | null;
+  policyTest?: string;
+  mode?: string;
+  policy?: string;
+  listener?: boolean;
+  takeover?: boolean;
+  available?: boolean;
+  health?: import("./types").HealthView;
+}
+
+export async function networkDiagnostics(check = false): Promise<NetworkReport> {
+  if (isPreview) return { routes: [], history: { events: [], dropped: 0 } };
+  return invoke("network_diagnostics", { check });
+}
+
+export async function previewTun(profileId: string) {
+  if (isPreview) throw new Error("Preview");
+  return invoke<{ protocol: string; rules: number; groups: number; bytes: number; fallback: boolean; warnings: string[] }>("preview_tun", { profileId });
 }

@@ -549,7 +549,7 @@ async fn test(app: &App, node: Option<&str>) -> anyhow::Result<()> {
 }
 
 async fn run(
-    app: &App,
+    app: &std::sync::Arc<App>,
     node: &str,
     mode: &str,
     policy: Option<&str>,
@@ -576,12 +576,13 @@ async fn run(
     for warning in &connected.connection.routing_warnings {
         println!("注意      {warning}");
     }
+    let monitor = tokio::spawn(app.clone().run_monitor());
     let mut reported_probe = None;
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
             break;
         }
-        if let Some(traffic) = app.poll_traffic().await {
+        if let Some(traffic) = app.poll_counters().await {
             println!(
                 "↓ {}/s  ↑ {}/s  累计 {} / {}",
                 text::rate(traffic.down_bps),
@@ -603,6 +604,7 @@ async fn run(
         }
         sleep(Duration::from_secs(1)).await;
     }
+    monitor.abort();
     app.disconnect().await.map_err(problem_to_anyhow)?;
     println!("已断开，系统代理（若有）已恢复。");
     Ok(())

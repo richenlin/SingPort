@@ -49,12 +49,25 @@ pub(crate) fn compile(input: CompileInput<'_>) -> Result<CompiledRouting, Proble
     let ready = input.mode == TakeoverMode::Tun
         && input.requested == RoutingPolicy::Rule
         && singport_platform::tun::rule_routing_ready();
-    compile_with_capability(input, ready)
+    compile_for_helper(
+        input,
+        ready,
+        ready && singport_platform::tun::supports_lists(),
+    )
 }
 
+#[cfg(test)]
 fn compile_with_capability(
     input: CompileInput<'_>,
+    ready: bool,
+) -> Result<CompiledRouting, Problem> {
+    compile_for_helper(input, ready, false)
+}
+
+fn compile_for_helper(
+    input: CompileInput<'_>,
     tun_ready: bool,
+    lists: bool,
 ) -> Result<CompiledRouting, Problem> {
     let CompileInput {
         mode,
@@ -127,7 +140,7 @@ fn compile_with_capability(
     let pac_rules =
         singport_config::routing::simplify_pac(singport_config::routing::deduplicate(pac_rules));
     if mode == TakeoverMode::Tun {
-        match tun_rules(rows, &pac_rules, tun_ready) {
+        match tun_rules(rows, &pac_rules, tun_ready, lists) {
             Ok(rules) => result.tun_rules = Some(rules),
             Err(problem) => {
                 if !allow_global_fallback {
@@ -171,6 +184,7 @@ fn tun_rules(
     rows: &[singport_store::RuleRow],
     pac_rules: &[CustomRule],
     tun_ready: bool,
+    lists: bool,
 ) -> Result<Vec<TunRule>, Problem> {
     if !tun_ready {
         return Err(tun_rules_unsupported(
@@ -182,6 +196,7 @@ fn tun_rules(
         .map(crate::rules::tun_rule)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|problem| tun_rules_unsupported(problem.detail.unwrap_or_default()))?;
+    let custom_len = dedupe_tun_rules(rules.clone()).len();
     rules.extend(pac_rules.iter().map(|r| TunRule {
         applications: Vec::new(),
         process_names: Vec::new(),
@@ -192,10 +207,30 @@ fn tun_rules(
             RuleAction::Block => TunRuleAction::Block,
         },
     }));
-    let rules = dedupe_tun_rules(rules);
+    let mut rules = dedupe_tun_rules(rules);
+    if lists {
+        let tail = rules.split_off(custom_len);
+        for rule in tail {
+            if let Some(last) = rules.last_mut()
+                && last.action == rule.action
+                && let TunRuleTarget::DomainSuffixList(values) = &mut last.target
+                && let TunRuleTarget::DomainSuffix(value) = &rule.target
+            {
+                values.push(value.clone());
+                continue;
+            }
+            let TunRuleTarget::DomainSuffix(value) = rule.target else {
+                unreachable!()
+            };
+            rules.push(TunRule {
+                target: TunRuleTarget::DomainSuffixList(vec![value]),
+                ..rule
+            });
+        }
+    }
     if rules.len() > singport_platform::tun::MAX_RULES {
         return Err(tun_rules_unsupported(format!(
-            "TUN 规则超出助手可执行的范围（{} 条 / 128 KiB）：共 {} 条；可精简 PAC",
+            "TUN 规则超出助手可执行的范围（{} 条 / 128 KiB）：共 {} 条；请升级助手或精简 PAC",
             singport_platform::tun::MAX_RULES,
             rules.len()
         )));
@@ -471,10 +506,12 @@ mod tests {
             RuleApplication::from_name(r"dir\Cursor.exe"),
             RuleApplication::from_name(".."),
             RuleApplication {
+                bundle: None,
                 path: Some("/opt/app".into()),
                 name: Some("app".into()),
             },
             RuleApplication {
+                bundle: None,
                 path: None,
                 name: None,
             },
@@ -715,6 +752,126 @@ mod tests {
         )
         .expect_err("rule routing is not open here");
         assert_eq!(error.code, TUN_RULES_UNSUPPORTED);
+    }
+
+    // Read only the explicitly supplied cache and bundles. Report counts and
+    // frame length only; never print the selected paths, domains or IPC frame.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "set SINGPORT_TEST_PAC_FILE and SINGPORT_TEST_APP_BUNDLES"]
+    fn local_pac_and_bundle_preflight() {
+        let app = crate::test_support::temp_app();
+        std::fs::copy(
+            std::env::var_os("SINGPORT_TEST_PAC_FILE").unwrap(),
+            app.paths().config_dir().join("pac-rules.json"),
+        )
+        .unwrap();
+        let pac = app.pac_rules().unwrap().unwrap();
+        let bundles = std::env::var_os("SINGPORT_TEST_APP_BUNDLES").unwrap();
+        for bundle in std::env::split_paths(&bundles) {
+            let bundle = bundle.canonicalize().unwrap();
+            let matches = crate::inspect_rule_applications(&bundle).unwrap();
+            assert!(matches.iter().all(|item| {
+                std::path::Path::new(item.path.as_ref().unwrap()).starts_with(&bundle)
+            }));
+            let mut selected = matches[0].clone();
+            selected.bundle = Some(bundle.display().to_string());
+            app.add_rule_for_applications("domain", "*", "proxy", &[selected])
+                .unwrap();
+            println!(
+                "bundle matches={} helper={} codex={}",
+                matches.len(),
+                matches
+                    .iter()
+                    .filter(|item| item.path.as_deref().unwrap().contains("Helper"))
+                    .count(),
+                matches
+                    .iter()
+                    .any(|item| item.path.as_deref().unwrap().ends_with("/codex"))
+            );
+        }
+        let mut rows = app.db().enabled_rules().unwrap();
+        assert!(!rows.is_empty());
+        crate::rules::expand_bundles(&mut rows).unwrap();
+        let compile = |lists| {
+            compile_for_helper(
+                CompileInput {
+                    mode: TakeoverMode::Tun,
+                    requested: RoutingPolicy::Rule,
+                    rows: &rows,
+                    pac: Some(&pac),
+                    allow_global_fallback: false,
+                    lan_direct: true,
+                },
+                true,
+                lists,
+            )
+        };
+        let plan = compile(true).unwrap();
+        let groups = plan.tun_rules.as_ref().unwrap().len();
+        if plan.rules.len() > 256 {
+            assert!(compile(false).is_err());
+        }
+        let request = singport_platform::tun::TunRequest {
+            doh: Some("1.1.1.1".parse().unwrap()),
+            socks_port: 10810,
+            upstream: "192.0.2.5".parse().unwrap(),
+            bridge_password: Some("a".repeat(32)),
+            lan_direct: true,
+            rules: plan.tun_rules,
+        };
+        request.validate().unwrap();
+        println!(
+            "rules={} groups={groups} bytes={}",
+            plan.rules.len(),
+            serde_json::to_vec(&request).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn compact_pac_preserves_order_and_fits_full_frame() {
+        let domains: Vec<_> = (0..6788).map(|i| format!("s{i}.test")).collect();
+        let pac = vec![vec![vec![], domains.clone()]];
+        let plan = compile_for_helper(
+            CompileInput {
+                mode: TakeoverMode::Tun,
+                requested: RoutingPolicy::Rule,
+                rows: &[],
+                pac: Some(&pac),
+                allow_global_fallback: false,
+                lan_direct: true,
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        let rules = plan.tun_rules.unwrap();
+        assert_eq!(rules.len(), 1);
+        let TunRuleTarget::DomainSuffixList(group) = &rules[0].target else {
+            panic!()
+        };
+        assert_eq!(
+            *group,
+            plan.rules
+                .iter()
+                .map(|r| r.value.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(group.len(), 6788);
+        let req = singport_platform::tun::TunRequest {
+            doh: None,
+            socks_port: 10810,
+            upstream: "192.0.2.5".parse().unwrap(),
+            bridge_password: Some("a".repeat(32)),
+            lan_direct: true,
+            rules: Some(rules),
+        };
+        assert!(serde_json::to_vec(&req).unwrap().len() <= 131072);
+        let mut mixed = plan.rules[..3].to_vec();
+        mixed[1].action = RuleAction::Direct;
+        let groups = tun_rules(&[], &mixed, true, true).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[1].action, TunRuleAction::Direct);
     }
 
     #[test]

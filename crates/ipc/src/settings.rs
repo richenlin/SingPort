@@ -160,6 +160,10 @@ impl Default for AppearanceSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdvancedSettings {
+    #[serde(default = "continuous_default")]
+    pub continuous_probe: bool,
+    #[serde(default)]
+    pub auto_recover: bool,
     #[serde(default)]
     pub port_forwarding: singport_domain::forwarding::PortForwarding,
     pub log_level: LogLevel,
@@ -170,9 +174,15 @@ pub struct AdvancedSettings {
     pub mux_concurrency: u16,
 }
 
+fn continuous_default() -> bool {
+    true
+}
+
 impl Default for AdvancedSettings {
     fn default() -> Self {
         Self {
+            continuous_probe: true,
+            auto_recover: false,
             // Info makes the kernel log every connection; a resident proxy
             // should not write that by default.
             log_level: LogLevel::Warn,

@@ -103,6 +103,8 @@ jobs:
       - name: Compile the desktop app
         shell: bash
         run: bash scripts/package-desktop.sh --no-bundle
+      - name: Verify embedded helper and offline core recovery
+        run: cargo test --manifest-path apps/desktop/Cargo.toml --locked --lib components::tests
 
   package:
     name: desktop · package
@@ -136,6 +138,8 @@ jobs:
       - name: Build installers into dist/
         shell: bash
         run: bash scripts/package-desktop.sh
+      - name: Verify embedded helper and offline core recovery
+        run: cargo test --manifest-path apps/desktop/Cargo.toml --locked --lib components::tests
       - name: Verify Naive and WireGuard forwarding with the packaged Windows core
         if: runner.os == 'Windows'
         shell: pwsh

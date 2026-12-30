@@ -110,7 +110,7 @@ pub fn emit(plan: &SessionPlan) -> Result<EmittedConfig, ConfigError> {
         root.insert("endpoints".into(), endpoints);
         root.insert(
             "outbounds".into(),
-            json!([{"type":"direct","tag":"direct"}]),
+            json!([{"type":"direct","tag":"direct","domain_resolver":"dns-local"}]),
         );
     } else {
         root.insert("outbounds".into(), outbounds(plan)?);
@@ -249,7 +249,7 @@ fn dns_strategy(value: &str) -> &str {
 
 fn outbounds(plan: &SessionPlan) -> Result<Value, ConfigError> {
     let mut outbounds = vec![proxy_outbound(plan)?];
-    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    outbounds.push(json!({"type": "direct", "tag": "direct", "domain_resolver":"dns-local"}));
     Ok(Value::Array(outbounds))
 }
 
@@ -257,6 +257,10 @@ fn proxy_outbound(plan: &SessionPlan) -> Result<Value, ConfigError> {
     let profile = &plan.profile;
     let mut outbound = Map::new();
     outbound.insert("tag".into(), json!(PROXY_TAG));
+    // Bootstrap the node independently of the remote resolver that uses it.
+    if profile.address.parse::<std::net::IpAddr>().is_err() {
+        outbound.insert("domain_resolver".into(), json!("dns-local"));
+    }
     outbound.insert("server".into(), json!(profile.address));
     outbound.insert("server_port".into(), json!(profile.port));
 
@@ -628,11 +632,19 @@ fn route(plan: &SessionPlan) -> Value {
         route.insert("rule_set".into(), Value::Array(sets));
     }
     route.insert("final".into(), json!(final_tag));
-    route.insert("default_domain_resolver".into(), json!("dns-local"));
-    // On Windows pinning WireGuard UDP to the default physical adapter
+    // Direct dials and node bootstrap explicitly use local DNS. Other lookups
+    // use the remote path; protocols that accept hostnames retain the name.
+    let local = plan.policy == RoutingMode::Direct
+        || matches!(plan.profile.protocol, Protocol::WireGuard(_))
+            && plan.profile.address.parse::<std::net::IpAddr>().is_err();
+    route.insert(
+        "default_domain_resolver".into(),
+        json!(if local { "dns-local" } else { "dns-remote-0" }),
+    );
+    // On Windows and macOS, pinning WireGuard UDP to the default physical adapter
     // prevents the handshake from reaching peers on the loopback adapter.
     let host = &plan.profile.address;
-    let loopback_peer = cfg!(windows)
+    let loopback_peer = cfg!(any(windows, target_os = "macos"))
         && matches!(plan.profile.protocol, Protocol::WireGuard(_))
         && (host.eq_ignore_ascii_case("localhost")
             || host
@@ -1329,7 +1341,15 @@ mod tests {
                     .iter()
                     .all(|rule| rule["action"] == "sniff")
             );
-            assert_eq!(value["route"]["default_domain_resolver"], "dns-local");
+            assert_eq!(
+                value["route"]["default_domain_resolver"],
+                if policy == RoutingMode::Direct {
+                    "dns-local"
+                } else {
+                    "dns-remote-0"
+                }
+            );
+            assert_eq!(value["outbounds"][1]["domain_resolver"], "dns-local");
         }
     }
 

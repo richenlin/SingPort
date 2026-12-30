@@ -69,6 +69,8 @@ enum Command {
     TunStdio,
     /// Report support for the structured TUN routing protocol.
     TunCapabilities,
+    #[command(hide = true)]
+    TunFeatures,
     /// Private Windows UAC entry point; only accepts a local lease identifier.
     #[cfg(windows)]
     TunPipeV2 { nonce: String, caller: u32 },
@@ -116,6 +118,12 @@ fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     if unsafe { libc::geteuid() } == 0 {
         bail!("only tun-stdio may run with elevated privileges");
+    }
+    if matches!(cli.command, Command::TunFeatures) {
+        if singport_platform::tun::RULE_ROUTING_SUPPORTED {
+            println!("{}", singport_platform::tun::LIST_CAPABILITY);
+        }
+        return Ok(());
     }
     if matches!(cli.command, Command::TunCapabilities) {
         if singport_platform::tun::RULE_ROUTING_SUPPORTED {
@@ -190,7 +198,7 @@ fn into_request(command: Command) -> anyhow::Result<HelperRequest> {
             AutostartAction::Disable => HelperRequest::AutostartDisable,
         },
         Command::Status => HelperRequest::Status,
-        Command::Serve | Command::TunStdio | Command::TunCapabilities => {
+        Command::Serve | Command::TunStdio | Command::TunFeatures | Command::TunCapabilities => {
             bail!("serve is handled separately")
         }
         #[cfg(windows)]

@@ -102,6 +102,8 @@ pub struct ConnectionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_probe: Option<NodeProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     /// Set when the system proxy / TUN was applied. A failed takeover with a
     /// healthy kernel is still *not* "connected" for the user.
@@ -128,6 +130,7 @@ impl Default for ConnectionState {
             inbound_port: None,
             api_port: None,
             node_probe: None,
+            health: None,
             started_at: None,
             takeover_applied: false,
             lan: None,
@@ -195,7 +198,7 @@ pub struct AppSnapshot {
     /// when true but `tun_available` is false it is shown disabled with a hint.
     #[serde(default)]
     pub tun_supported: bool,
-    /// The app can deploy a bundled TUN helper itself (Windows portable).
+    /// The app can deploy a bundled TUN helper itself with system authorization.
     #[serde(default)]
     pub tun_deployable: bool,
     #[serde(default)]
@@ -249,4 +252,17 @@ mod tests {
         assert_eq!(state.policy, RoutingPolicy::Rule);
         assert!(!state.is_busy());
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthView {
+    pub state: String,
+    pub failures: u32,
+    pub checked: Option<DateTime<Utc>>,
+    pub last_success: Option<DateTime<Utc>>,
+    pub next_secs: u32,
+    pub reason: String,
+    pub ingress: Option<bool>,
+    pub action: String,
 }

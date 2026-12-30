@@ -286,16 +286,17 @@ const { PortForwardEditor } = load("../src/components/PortForwardEditor.tsx", {
   "./Controls": load("../src/components/Controls.tsx", { ...editorMocks, "./Icon": editorMocks["../components/Icon"] }),
   "./Icon": editorMocks["../components/Icon"],
 });
-function settingsMarkup(tab) {
+function settingsMarkup(tab, components = {}) {
   const state = {
     rules: [],
     snapshot: {
       settings: { ...preferences, appearance: { theme: "system", language: "system" } },
-      connection: { phase: "disconnected" }, version: {}, cores: [], tunDeployable: true,
+      connection: { phase: "disconnected" }, version: {}, cores: [], tunDeployable: true, ...components,
     },
   };
   const { SettingsPage } = load("../src/pages/Settings.tsx", {
     ...editorMocks,
+    "./NetworkDiagnostics": load("../src/pages/NetworkDiagnostics.tsx", { ...editorMocks, "../lib/api": {}, "../components/Modal": {} }),
     "../components/PortForwardEditor": { PortForwardEditor },
     "../components/Controls": load("../src/components/Controls.tsx", { ...editorMocks, "./Icon": editorMocks["../components/Icon"] }),
     "../components/Modal": {},
@@ -312,6 +313,31 @@ const routing = settingsMarkup("rules");
 assert.match(routing, /settings.group.routing.*settings.dnsStrategy.*aria-expanded="false" aria-controls="custom-dns".*settings.group.subscription.*settings.pac.update/s);
 assert.doesNotMatch(routing, /settings.concurrency|settings.timeout/);
 assert.match(settingsMarkup("core"), /settings.maintenanceTitle.*maintenance.check.*settings.coreStatus.*settings.logs/s);
+assert.match(settingsMarkup("core"), /health.title.*health.monitor.*health.auto/s);
+const repair = settingsMarkup("core", { tunAvailable: false,
+  cores: [{ kind: "sing-box", installed: false, protocols: [] }] });
+assert.match(repair, /settings.cores.probe.*sing-box.*settings.cores.missing.*settings.cores.install.*maintenance.tun.*maintenance.tunDeploy.*settings.logs/s);
+const damaged = settingsMarkup("core", { tunAvailable: true,
+  cores: [{ kind: "sing-box", installed: false, protocols: [], lastError: { code: "broken" } }] });
+assert.match(damaged, /sing-box.*settings.cores.unavailable.*settings.cores.reinstall.*maintenance.tun.*settings.cores.installed.*settings.cores.reinstall/s);
+assert.doesNotMatch(settingsMarkup("core", { tunDeployable: false }), /maintenance.tunDeploy/);
+function buttonDisabled(markup, label) {
+  const button = [...markup.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)].find(m => m[2].trim() === label);
+  assert.ok(button, "missing " + label);
+  return /\bdisabled\b/.test(button[1]);
+}
+for (const [phase, mode, blocked] of [
+  ["connected", "system-proxy", false], ["connected", "manual", false],
+  ["connected", "tun", true], ["failed", "tun", false], ["disconnected", "tun", false],
+  ["connecting", "manual", true], ["disconnecting", "system-proxy", true],
+]) {
+  const html = settingsMarkup("core", { connection: { phase, mode }, tunAvailable: false,
+    cores: [{ kind: "sing-box", installed: true, protocols: [] }] });
+  assert.equal(buttonDisabled(html, "maintenance.tunDeploy"), blocked, phase + "/" + mode);
+  assert.equal(buttonDisabled(html, "settings.cores.reinstall"), !["failed", "disconnected"].includes(phase));
+  if (mode === "tun" && phase === "connected") assert.match(html, /maintenance.tunInUse/);
+}
+console.log("PASS: TUN helper repair stays enabled during system proxy and manual connections while the main core stays locked");
 console.log("PASS: general, DNS, PAC and app update controls in their primary sections");
 
 const forward = { listenPort: 13306, address: "db.example.com", targetPort: 3306, policy: "proxy" };
@@ -392,6 +418,12 @@ function renderRouting(mode, policy, options = {}) {
   };
   return renderToStaticMarkup(React.createElement(ConnectionPage));
 }
+for (const state of ["degraded", "unavailable", "stale", "disabled", "recovering", "offline"]) {
+  const html = renderRouting("manual", "global", { connection: {
+    phase: "connected", mode: "manual", policy: "global", nodeProbe: { status: "ok" }, health: { state },
+  } });
+  assert.ok(html.includes("health." + state) && !html.includes("connection.probe.ok"));
+}
 for (const detail of ["节点证书不受信任", "节点认证失败", "UDP 节点探测超时"]) {
   const failed = renderRouting("manual", "global", {
     connection: { phase: "failed", mode: "manual", policy: "global", error: { code: "network_error", detail } },
@@ -431,6 +463,38 @@ const fallback = renderRouting("tun", "global", {
 assert.ok(fallback.includes("connection.policy.actual"));
 assert.ok(fallback.includes('value="global" selected="">connection.policy.global</option>'));
 console.log("PASS: connection matrix, platform gates, mixed port and explicit fallback");
+
+for (const mode of ["system-proxy", "manual"]) {
+  const page = renderRouting(mode, "global", { tunAvailable: false, tunDeployable: true });
+  assert.match(page, /connection.mode.tunDeploy</);
+}
+assert.doesNotMatch(renderRouting("tun", "global", { tunAvailable: false, tunDeployable: true }), /connection.mode.tunDeploy</);
+const repairStore = loadStore();
+const originalSession = { phase: "connected", profileId: "existing", mode: "system-proxy", startedAt: "t1" };
+repairStore.setState({ toast: () => {} });
+repairStore.getState().adoptSnapshot({ ...snapshot(0), connection: originalSession, tunAvailable: false });
+let deployments = 0, probes = 0, finishDeployment;
+api.cores = async () => { probes++; return []; };
+api.snapshot = async () => ({ tunAvailable: probes === 2, tunRuleRouting: probes === 2 });
+api.deployTun = () => new Promise((_, reject) => { deployments++; finishDeployment = reject; });
+const installing = repairStore.getState().deployTun();
+assert.equal(repairStore.getState().deployingTun, true);
+assert.equal(await repairStore.getState().deployTun(), false);
+assert.equal(deployments, 1);
+finishDeployment({ code: "takeover_failed", detail: "cancelled" });
+assert.equal(await installing, false);
+assert.equal(repairStore.getState().deployingTun, false);
+assert.equal(repairStore.getState().snapshot.tunAvailable, false);
+api.deployTun = async () => { deployments++; };
+assert.equal(await repairStore.getState().deployTun(), true);
+assert.equal(probes, 2);
+assert.equal(repairStore.getState().snapshot.tunAvailable, true);
+assert.equal(repairStore.getState().snapshot.tunRuleRouting, true);
+assert.equal(repairStore.getState().snapshot.connection, originalSession);
+repairStore.getState().adoptSnapshot({ ...snapshot(0), connection: { ...originalSession, mode: "tun" } });
+assert.equal(await repairStore.getState().deployTun(), false);
+assert.equal(deployments, 2);
+console.log("PASS: TUN cancellation, duplicate prevention, retry, probe refresh and active session preservation");
 
 const live = { ...snapshot(0), connection: { phase: "connected", profileId: "old", startedAt: "t1" } };
 const online = loadStore();

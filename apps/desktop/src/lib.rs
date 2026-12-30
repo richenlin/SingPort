@@ -4,6 +4,8 @@
 //! and the UI talks to nothing else. That keeps the desktop build testable in
 //! CI without a display server and means the CLI and the GUI cannot drift.
 
+mod components;
+
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,8 +63,30 @@ struct TauriEvents {
 
 impl singport_app::EventSink for TauriEvents {
     fn emit(&self, name: &str, payload: Value) {
+        if name == singport_ipc::EventName::SESSION
+            && let Some(tray) = self.handle.tray_by_id("main")
+        {
+            let phase = payload
+                .pointer("/connection/phase")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let status = payload
+                .pointer("/connection/health/state")
+                .and_then(Value::as_str)
+                .unwrap_or(phase);
+            let _ = tray.set_tooltip(Some(format!("Singport · {status}")));
+        }
         let _ = self.handle.emit(name, payload);
     }
+}
+
+#[tauri::command]
+async fn network_diagnostics(state: State<'_, Shell>, check: bool) -> Result<Value, Problem> {
+    Ok(state.app.network_diagnostics(check).await)
+}
+#[tauri::command]
+async fn preview_tun(state: State<'_, Shell>, profile_id: uuid::Uuid) -> Result<Value, Problem> {
+    state.app.preview_tun(profile_id).await
 }
 
 #[tauri::command]
@@ -430,6 +454,20 @@ fn cores_status(state: State<'_, Shell>) -> Value {
 
 #[tauri::command]
 async fn cores_probe(state: State<'_, Shell>) -> Result<Value, Problem> {
+    let _guard = state.app.component_guard(false).await?;
+    let paths = state.app.paths().clone();
+    let (recovered, ready) = tokio::task::spawn_blocking(move || {
+        (components::recovered(&paths), components::tun_ready())
+    })
+    .await
+    .map_err(|e| Problem::internal(e.to_string()))?;
+    state.app.record_tun_probe(ready);
+    state.app.rescan_cores();
+    if let Some(path) = recovered {
+        state
+            .app
+            .set_core_path(singport_domain::CoreKind::SingBox, Some(path));
+    }
     Ok(serde_json::to_value(state.app.refresh_core_versions().await).unwrap_or(Value::Null))
 }
 
@@ -440,7 +478,24 @@ async fn cores_install(
     url: Option<String>,
     sha256: Option<String>,
 ) -> Result<Value, Problem> {
-    let status = state.app.install_core(kind, url, sha256).await?;
+    let _guard = state.app.component_guard(true).await?;
+    let status = if url.is_none() && sha256.is_none() {
+        let paths = state.app.paths().clone();
+        let path = tokio::task::spawn_blocking(move || components::restore_core(&paths))
+            .await
+            .map_err(|e| Problem::internal(e.to_string()))?
+            .map_err(|e| Problem::config(format!("恢复 sing-box 失败: {e}")))?;
+        state.app.set_core_path(kind, Some(path));
+        state
+            .app
+            .refresh_core_versions()
+            .await
+            .into_iter()
+            .find(|s| s.kind == kind)
+            .ok_or_else(|| Problem::config("未找到 sing-box"))?
+    } else {
+        state.app.install_core(kind, url, sha256).await?
+    };
     Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
 
@@ -463,30 +518,50 @@ async fn rule_pick_applications(
     let path = path
         .into_path()
         .map_err(|_| Problem::config("请选择本地应用"))?;
-    singport_app::inspect_rule_applications(&path)
+    let source = path.clone();
+    let choices =
+        tokio::task::spawn_blocking(move || singport_app::inspect_rule_applications(&source))
+            .await
+            .map_err(|e| Problem::internal(e.to_string()))??;
+    #[cfg(target_os = "macos")]
+    if path.is_dir()
+        && let Some(main) = choices.first()
+    {
+        let mut bundle = main.clone();
+        bundle.bundle = Some(
+            path.canonicalize()
+                .map_err(|_| Problem::config("无法读取应用包"))?
+                .display()
+                .to_string(),
+        );
+        return Ok(std::iter::once(bundle).chain(choices).collect());
+    }
+    Ok(choices)
 }
 
 #[tauri::command]
-async fn tun_deploy() -> Result<(), Problem> {
-    #[cfg(windows)]
-    {
-        tauri::async_runtime::spawn_blocking(|| {
-            let expected = env!("SINGPORT_TUN_BUNDLE").replace('|', "\n");
-            let bundle = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("windows-tun")))
-                .ok_or_else(|| Problem::config("无法定位免安装包的 TUN 组件"))?;
-            singport_platform::tun::windows::deploy_portable_bundle(&bundle, &expected).map_err(
-                |error| Problem::new("takeover_failed", false).with_detail(error.to_string()),
-            )
-        })
-        .await
-        .map_err(|error| Problem::internal(format!("部署 TUN 组件失败: {error}")))?
+async fn tun_deploy(state: State<'_, Shell>) -> Result<(), Problem> {
+    let guard = state.app.tun_install_guard().await?;
+    let app = state.app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        // Keep the reservation even if the initiating webview closes.
+        let _guard = guard;
+        let result = components::deploy();
+        let ready = components::tun_ready();
+        app.record_tun_probe(ready);
+        (result, ready)
+    })
+    .await
+    .map_err(|e| Problem::internal(e.to_string()))?;
+    result
+        .0
+        .map_err(|error| Problem::new("takeover_failed", false).with_detail(error.to_string()))?;
+    if !result.1 {
+        return Err(Problem::config(
+            "TUN 组件安装后校验失败，请检查系统授权和安装目录权限",
+        ));
     }
-    #[cfg(not(windows))]
-    {
-        Err(Problem::config("当前平台不需要部署 TUN 组件"))
-    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -618,6 +693,11 @@ pub fn run() {
                 }
             };
 
+            if let Some(path) = components::recovered(app.paths()) {
+                app.set_core_path(singport_domain::CoreKind::SingBox, Some(path));
+            }
+            app.record_tun_probe(components::tun_ready());
+
             // The login entry must point at this executable: a portable copy
             // or a moved folder self-repairs its registration here.
             if let Err(problem) = app.sync_autostart() {
@@ -628,13 +708,14 @@ pub fn run() {
             // and notices a dead kernel. Once a second while someone is
             // watching; otherwise slower, which still yields exact totals since
             // the kernel counters are cumulative.
+            tauri::async_runtime::spawn(app.clone().run_monitor());
             let pump = Arc::clone(&app);
             let pump_handle = handle.handle().clone();
             let pump_wake = Arc::new(Notify::new());
             let woken = Arc::clone(&pump_wake);
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let _ = pump.poll_traffic().await;
+                    let _ = pump.poll_counters().await;
                     let watched = pump_handle
                         .get_webview_window("main")
                         .is_some_and(|window| {
@@ -782,6 +863,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_snapshot,
+            network_diagnostics,
+            preview_tun,
             app_version,
             session_connect,
             session_disconnect,

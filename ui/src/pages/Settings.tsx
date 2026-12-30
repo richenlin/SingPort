@@ -8,6 +8,7 @@ import { problemTextSafe, useLang, useStore, useT } from "../store";
 import type { Language, LogEntry, LogLevel, SettingsGroupId, SettingsView, Theme } from "../lib/types";
 import { defaultPacUrl, categories, categoryOf, invalidField, resolveDraft, type Category, type SettingsDraft } from "../lib/settings";
 import { api, toProblem, type BackupPreview } from "../lib/api";
+import { NetworkDiagnostics } from "./NetworkDiagnostics";
 import { isPreview } from "../lib/api";
 import type { RuleApplication, RuleView } from "../lib/types";
 
@@ -123,10 +124,12 @@ function applicationName(path: string) {
 }
 
 function appKey(app: RuleApplication) {
+  if (app.bundle) return `bundle:${app.bundle}`;
   return app.name !== undefined ? `name:${app.name}` : `path:${app.path ?? ""}`;
 }
 
 function appLabel(app: RuleApplication) {
+  if (app.bundle) return applicationName(app.bundle);
   return app.name !== undefined ? app.name : applicationName(app.path ?? "");
 }
 
@@ -190,8 +193,8 @@ function RulesEditor() {
                 ) : null}
               </span>
               <span className="mono rules-value">{rule.value}</span>
-              <span className="mono rules-value" aria-label={t("settings.rules.application")} title={rule.applications?.map((app) => app.path ?? app.name ?? "").join("\n")}>
-                {rule.applications?.length ? rule.applications.map((app) => (app.name !== undefined ? `name:${app.name}` : applicationName(app.path ?? ""))).join(", ") : "*"}
+              <span className="mono rules-value" aria-label={t("settings.rules.application")} title={rule.applications?.map((app) => app.bundle ?? app.path ?? app.name ?? "").join("\n")}>
+                {rule.applications?.length ? rule.applications.map((app) => (app.name !== undefined ? `name:${app.name}` : appLabel(app))).join(", ") : "*"}
               </span>
               <span className="badge" data-tone={rule.action === "block" ? "danger" : rule.action === "direct" ? "ok" : "active"}>
                 {t(`settings.rules.action.${rule.action}`)}
@@ -216,15 +219,15 @@ function RulesEditor() {
   );
 }
 
-function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) {
+function RuleModal({ rule, candidate, onClose }: { rule?: RuleView; candidate?: string; onClose: () => void }) {
   const t = useT();
   const addRule = useStore((state) => state.addRule);
   const updateRule = useStore((state) => state.updateRule);
   const [saving, setSaving] = useState(false);
   const bypassLocal = useStore((state) => state.snapshot?.settings.inbound.bypassLocal ?? true);
-  const [kind, setKind] = useState(rule?.kind ?? "domain-suffix");
-  const [value, setValue] = useState(rule?.value ?? "");
-  const [action, setAction] = useState(rule?.action ?? "direct");
+  const [kind, setKind] = useState(rule?.kind ?? (candidate ? "domain" : "domain-suffix"));
+  const [value, setValue] = useState(rule?.value ?? candidate ?? "");
+  const [action, setAction] = useState(rule?.action ?? (candidate ? "proxy" : "direct"));
   const shadow = shadowedException(kind, value, action, bypassLocal);
 
   const [candidates, setCandidates] = useState<RuleApplication[]>(rule?.applications ?? []);
@@ -237,7 +240,17 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
   const applications = pending && !selected.some((item) => item.name === pending)
     ? [...selected, { name: pending }] : selected;
   const invalidWildcard = value.trim() === "*" && (kind !== "domain" || !applications.length);
-  const cannotSave = saving || picking || !value.trim() || invalidWildcard;
+  const rules = useStore(state => state.rules);
+  const host = value.trim().toLowerCase();
+  const prior = rules.slice(0, rule ? rules.findIndex(r => r.id === rule.id) : rules.length).find(r => {
+    if (!r.enabled || r.inactiveReason || !["domain", "domain-suffix"].includes(kind)) return false;
+    const earlier = r.value.toLowerCase();
+    const sameTarget = (r.kind === "domain" && ((kind === "domain" && earlier === host) || earlier === "*"))
+      || (r.kind === "domain-suffix" && (host === earlier || host.endsWith("." + earlier)));
+    return sameTarget && (!r.applications?.length ||
+      r.applications.some(a => applications.some(b => appKey(a) === appKey(b))));
+  });
+  const cannotSave = saving || picking || !value.trim() || invalidWildcard || applications.length > 32;
 
   const pick = async () => {
     setPicking(true);
@@ -246,7 +259,8 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
       const found = await api.pickRuleApplications();
       if (found.length === 0) return;
       setCandidates((current) => [...new Map([...current, ...found].map((app) => [appKey(app), app])).values()]);
-      setSelected((current) => [...new Map([...current, ...found].map((app) => [appKey(app), app])).values()]);
+      const defaults = found[0].bundle ? [found[0]] : found;
+      setSelected((current) => [...new Map([...current, ...defaults].map((app) => [appKey(app), app])).values()]);
     } catch (error) {
       setPickerError(problemTextSafe(useStore.getState().lang, toProblem(error)));
     } finally {
@@ -310,6 +324,9 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
           options={RULE_ACTIONS.map((item) => ({ value: item, label: t(`settings.rules.action.${item}`) }))}
         />
       </div>
+      {prior && <p className="field-hint" role="status">{t("health.conflict")} {prior.value} → {prior.action}</p>}
+      {candidate && <p className="field-hint">{t("health.candidateHint")}</p>}
+      {applications.length > 32 && <p className="field-hint" role="alert">{t("health.tooMany")}</p>}
       {shadow ? <p className="field-hint" role="status">{t("settings.rules.shadowHint")}</p> : null}
       <div className="rule-app-picker">
         <span className="field-label">{t("settings.rules.application")}</span>
@@ -340,24 +357,28 @@ function RuleModal({ rule, onClose }: { rule?: RuleView; onClose: () => void }) 
             setValue("*");
           }}>{t("settings.rules.anyTarget")}</button>
         ) : null}
+        {selected.some(a => a.bundle) && <p className="field-hint">{t("settings.rules.bundleHint")}</p>}
         {candidates.length > 0 ? (
           <div className="rule-app-candidates">
             {candidates.map((app) => (
-              <label key={appKey(app)} title={app.name !== undefined ? app.name : displayPath(app.path ?? "")}>
+              <label key={appKey(app)} title={app.name !== undefined ? app.name : displayPath(app.bundle ?? app.path ?? "")}>
                 <input
                   type="checkbox"
                   checked={selected.some((item) => appKey(item) === appKey(app))}
                   onChange={(event) => {
                     const checked = event.target.checked;
-                    setSelected((current) => checked ? [...current, app] : current.filter((item) => appKey(item) !== appKey(app)));
+                    setSelected((current) => checked ? [...current.filter(item =>
+                      !(app.bundle && item.path?.startsWith(app.bundle + "/"))
+                      && !(item.bundle && app.path?.startsWith(item.bundle + "/"))), app]
+                      : current.filter((item) => appKey(item) !== appKey(app)));
                   }}
                 />
                 <span>
                   <span className="badge" data-tone={app.name !== undefined ? "active" : "ok"} style={{ marginRight: 6 }}>
-                    {t(app.name !== undefined ? "settings.rules.matchName" : "settings.rules.matchPath")}
+                    {t(app.bundle ? "settings.rules.bundle" : app.name !== undefined ? "settings.rules.matchName" : "settings.rules.matchPath")}
                   </span>
                   {appLabel(app)}
-                  <small className="mono">{app.name !== undefined ? app.name : displayPath(app.path ?? "")}</small>
+                  <small className="mono">{app.name !== undefined ? app.name : displayPath(app.bundle ?? app.path ?? "")}</small>
                 </span>
               </label>
             ))}
@@ -421,22 +442,23 @@ function LogDialog({ onClose }: { onClose: () => void }) {
   </Modal>;
 }
 
-function TunDeployment() {
+function TunDeployment({ ready }: { ready: boolean }) {
   const t = useT();
-  const refresh = useStore(state => state.refresh);
-  const toast = useStore(state => state.toast);
-  const [pending, setPending] = useState(false);
-  return <Field label={t("maintenance.tun")} hint={t("maintenance.tunHint")} inline>
-    <button type="button" className="btn btn-outline btn-sm" disabled={pending} onClick={async () => {
-      setPending(true);
-      try {
-        await api.deployTun();
-        await refresh();
-        toast("ok", t("maintenance.tunDeployed"));
-      } catch (error) {
-        toast("danger", t("maintenance.failed"), problemTextSafe(useStore.getState().lang, toProblem(error)));
-      } finally { setPending(false); }
-    }}>{t("maintenance.tunDeploy")}</button>
+  const connection = useStore(state => state.snapshot!.connection);
+  const busy = useStore(state => state.busy);
+  const pending = useStore(state => state.deployingTun);
+  const deploy = useStore(state => state.deployTun);
+  const inUse = connection.phase === "connected" && connection.mode === "tun";
+  const switching = connection.phase === "connecting" || connection.phase === "disconnecting";
+  const hint = t(inUse ? "maintenance.tunInUse" : switching ? "maintenance.tunSwitching" : "maintenance.tunHint");
+  return <Field label={t("maintenance.tun")} hint={hint} inline>
+    <span className="badge" data-tone={ready ? "ok" : "warn"}>
+      {t(ready ? "settings.cores.installed" : "settings.cores.unavailable")}
+    </span>
+    <button type="button" className="btn btn-outline btn-sm" disabled={pending || !!busy || inUse || switching}
+      title={hint} onClick={() => void deploy()}>
+      {t(pending ? "connection.mode.tunDeploying" : ready ? "settings.cores.reinstall" : "maintenance.tunDeploy")}
+    </button>
   </Field>;
 }
 
@@ -591,17 +613,25 @@ export function SettingsPage() {
   const page = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState<Partial<Record<Category, boolean>>>({});
   const advancedPanel = useRef<HTMLDivElement>(null);
+  const inspectComponents = !!snapshot && !isPreview && categoryOf(savedGroup) === "core";
+  useEffect(() => {
+    if (inspectComponents) void probeCores();
+  }, [inspectComponents, probeCores]);
   if (!snapshot) return <div className="page" />;
   const { settings } = snapshot;
   const { values, patches, count } = resolveDraft(settings, drafts);
   const { startup, inbound, subscription, appearance, routing, advanced } = values;
   const category = categoryOf(savedGroup);
+  const idle = ["disconnected", "failed"].includes(snapshot.connection.phase);
   const term = search.trim().toLowerCase();
   const invalid = invalidField(values);
   const showDns = dnsOpen || !!term || invalid === "settings.dnsServers";
   const saving = busy === "settings";
   const reconnect = snapshot.connection.phase === "connected" &&
-    patches.some(({ group }) => ["advanced", "inbound", "routing"].includes(group));
+    patches.some(({ group }) => group === "advanced"
+      ? (Object.keys(advanced) as (keyof typeof advanced)[]).some(key =>
+        !["continuousProbe", "autoRecover"].includes(key) && JSON.stringify(advanced[key]) !== JSON.stringify(settings.advanced[key]))
+      : ["inbound", "routing"].includes(group));
   const patch = <K extends SettingsGroupId>(key: K, fields: Partial<SettingsView[K]>) => {
     setDrafts((current) => {
       const edits = { ...current[key], ...fields };
@@ -767,6 +797,9 @@ export function SettingsPage() {
     item(["maintenance.update", "maintenance.check", "maintenance.install"], <AppUpdates />),
   ]);
   section("core", "settings.coreStatus", "gauge", [
+    item(["health.title"], <NetworkDiagnostics editor={(domain, close) => <RuleModal candidate={domain} onClose={close} />} />),
+    toggle("health.monitor", advanced.continuousProbe ?? true, continuousProbe => patch("advanced", { continuousProbe }), "health.monitorHint"),
+    toggle("health.auto", advanced.autoRecover ?? false, autoRecover => patch("advanced", { autoRecover }), "health.autoHint"),
     item(["settings.cores", "settings.cores.install", "settings.cores.probe", "sing-box"], <>
       <div className="field">
         <div>
@@ -774,7 +807,7 @@ export function SettingsPage() {
           <p className="field-hint">{t("settings.cores.hint")}</p>
         </div>
         <div className="field-control" style={{ maxWidth: 360 }}>
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => void probeCores()}>
+          <button type="button" className="btn btn-outline btn-sm" disabled={!!busy} onClick={() => void probeCores()}>
             <Icon name="refresh" size={13} />
             {t("settings.cores.probe")}
           </button>
@@ -786,23 +819,26 @@ export function SettingsPage() {
             <div className="field-label" style={{ display: "flex", gap: 8, alignItems: "center" }}>
               {core.kind}
               <span className="badge" data-tone={core.installed ? "ok" : "warn"}>
-                {core.installed ? t("settings.cores.installed") : t("settings.cores.missing")}
+                {core.installed ? t("settings.cores.installed") : t(core.lastError ? "settings.cores.unavailable" : "settings.cores.missing")}
               </span>
             </div>
             <p className="field-hint mono">{core.path ?? core.protocols.join(" / ")}</p>
           </div>
           <div className="field-control is-inline">
-            {core.installed ? (
-              <span className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>{core.version ?? "—"}</span>
-            ) : (
-              <button type="button" className="btn btn-outline btn-sm" disabled={busy !== null} onClick={() => void installCore(core.kind)}>
-                {busy === "install-core" ? t("connection.installingCore") : t("settings.cores.install")}
-              </button>
-            )}
+            {core.installed && <span className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>{core.version}</span>}
+            <button type="button" className="btn btn-outline btn-sm" disabled={!!busy || !idle}
+              title={!idle ? t("maintenance.disconnect") : undefined} onClick={() => void installCore(core.kind)}>
+              {t(busy === "install-core" ? "connection.installingCore" :
+                core.installed || core.lastError ? "settings.cores.reinstall" : "settings.cores.install")}
+            </button>
           </div>
         </div>
       ))}
     </>),
+    ...(!isPreview && snapshot.tunDeployable ? [
+      item(["maintenance.tun", "maintenance.tunDeploy", "maintenance.tunHint", "TUN"],
+        <TunDeployment ready={!!snapshot.tunAvailable} />),
+    ] : []),
   ]);
   section("core", "settings.logs", "tag", [
     choice<LogLevel>("settings.logLevel", advanced.logLevel, logLevel => patch("advanced", { logLevel }),
@@ -820,10 +856,6 @@ export function SettingsPage() {
         muxConcurrency => patch("advanced", { muxConcurrency }), 1, 256).content}
     </>),
   ], true);
-  if (!isPreview && snapshot.tunDeployable) section("core", "settings.components", "shield", [
-    item(["settings.components", "maintenance.tun", "maintenance.tunDeploy", "maintenance.tunHint"], <TunDeployment />),
-  ], true);
-
   if (!isPreview) section("core", "settings.maintenance", "download", [
     item(["maintenance.local", "maintenance.backup", "maintenance.restore", "maintenance.webdavHint", "maintenance.export", "maintenance.preview", "WebDAV"],
       <Maintenance dirty={count > 0} />),

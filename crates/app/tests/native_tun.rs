@@ -50,6 +50,7 @@ async fn windows_tun_lease_recovers_after_client_kill() {
             .await
             .unwrap();
         let request = tun::TunRequest {
+            doh: None,
             socks_port: listener.local_addr().unwrap().port(),
             bridge_password: None,
             upstream,

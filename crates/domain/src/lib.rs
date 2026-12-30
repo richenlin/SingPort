@@ -57,6 +57,9 @@ pub const LAN_DIRECT_CIDRS: &[&str] =
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleApplication {
+    /// Opt-in bundle source. Older clients only see the main executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +69,7 @@ pub struct RuleApplication {
 impl RuleApplication {
     pub fn from_path(path: impl Into<String>) -> Self {
         Self {
+            bundle: None,
             path: Some(path.into()),
             name: None,
         }
@@ -73,6 +77,7 @@ impl RuleApplication {
 
     pub fn from_name(name: impl Into<String>) -> Self {
         Self {
+            bundle: None,
             path: None,
             name: Some(name.into()),
         }

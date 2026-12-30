@@ -9,7 +9,9 @@
 pub mod backup;
 mod diagnostics;
 pub mod error;
+mod health;
 pub mod importer;
+mod journal;
 pub mod latency;
 pub mod logging;
 mod pac_rules;
@@ -184,12 +186,15 @@ pub struct App {
     pac_startup_pending: AtomicBool,
     pub(crate) session: Mutex<SessionRuntime>,
     pub(crate) op_lock: tokio::sync::Mutex<()>,
+    tun_install: Arc<tokio::sync::Mutex<()>>,
     subscription_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) events: Arc<dyn EventSink>,
     pub(crate) logs: Arc<LogBus>,
     pub(crate) proxy: Arc<dyn SystemProxy>,
     pub(crate) cores: RwLock<singport_engine::CoreBinaries>,
     pub(crate) bundled_cores: Option<std::path::PathBuf>,
+    journal: journal::Journal,
+    component_probe: Mutex<(Option<Vec<CoreStatus>>, Option<bool>)>,
     warnings: Mutex<Vec<String>>,
     version: String,
     probe_url: String,
@@ -218,6 +223,7 @@ impl App {
             logs.warn("settings", warning.clone());
         }
         let app = Arc::new(Self {
+            journal: journal::Journal::new(paths.logs_dir()),
             paths: paths.clone(),
             db: Mutex::new(db),
             sealer,
@@ -226,12 +232,14 @@ impl App {
             settings_revision: AtomicU64::new(1),
             session: Mutex::new(SessionRuntime::new()),
             op_lock: tokio::sync::Mutex::new(()),
+            tun_install: Arc::new(tokio::sync::Mutex::new(())),
             subscription_refresh_lock: tokio::sync::Mutex::new(()),
             events: options.events,
             logs,
             proxy: options.proxy,
             cores: RwLock::new(cores),
             bundled_cores: options.bundled_cores,
+            component_probe: Mutex::new((None, None)),
             warnings: Mutex::new(warnings),
             version: options.version,
             probe_url: options.probe_url,
@@ -341,7 +349,12 @@ impl App {
         let previous_request = self.active_request().filter(|_| {
             next.inbound != previous.inbound
                 || next.routing != previous.routing
-                || next.advanced != previous.advanced
+                || next.advanced
+                    != singport_ipc::AdvancedSettings {
+                        continuous_probe: next.advanced.continuous_probe,
+                        auto_recover: next.advanced.auto_recover,
+                        ..previous.advanced.clone()
+                    }
         });
         let policy = next.policy();
         let policy_changed = previous.policy() != policy;
@@ -413,6 +426,9 @@ impl App {
     /// Kernel status for the settings page. Versions are probed lazily by
     /// `refresh_core_versions`; this only reports presence.
     pub fn cores_status(&self) -> Vec<CoreStatus> {
+        if let Some(status) = self.component_probe.lock().expect("components").0.clone() {
+            return status;
+        }
         let cores = self.cores.read().expect("cores").clone();
         [CoreKind::SingBox]
             .into_iter()
@@ -443,16 +459,41 @@ impl App {
                 last_error: None,
             };
             if let Some(path) = cores.path(kind) {
-                status.installed = true;
                 status.path = Some(path.display().to_string());
                 match singport_engine::cores::probe(kind, path).await {
-                    Ok(probe) => status.version = probe.version,
+                    Ok(probe) if probe.version.is_some() => {
+                        status.version = probe.version;
+                        status.installed = true;
+                    }
+                    Ok(_) => status.last_error = Some(Problem::config("无法识别 sing-box 版本")),
                     Err(error) => status.last_error = Some(error::from_engine(error)),
                 }
             }
             statuses.push(status);
         }
+        self.component_probe.lock().expect("components").0 = Some(statuses.clone());
         statuses
+    }
+
+    pub fn record_tun_probe(&self, ready: bool) {
+        self.component_probe.lock().expect("components").1 = Some(ready);
+    }
+
+    /// Serialize component replacement with connection startup and shutdown.
+    pub async fn component_guard(
+        &self,
+        replacing: bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, Problem> {
+        let guard = self.op_lock.lock().await;
+        if replacing
+            && !matches!(
+                self.session.lock().expect("session").phase(),
+                ConnectionPhase::Disconnected | ConnectionPhase::Failed
+            )
+        {
+            return Err(Problem::config("请先断开连接再安装组件"));
+        }
+        Ok(guard)
     }
 
     /// Download and install a kernel, then re-probe it.
@@ -492,6 +533,7 @@ impl App {
         let mut cores = self.cores.write().expect("cores");
         let _ = kind; // sing-box is the only kernel; the id keeps the API stable.
         *cores = cores.clone().with_overrides(path);
+        self.component_probe.lock().expect("components").0 = None;
     }
 
     pub fn rescan_cores(&self) {
@@ -500,6 +542,7 @@ impl App {
             self.bundled_cores.as_deref(),
         );
         *self.cores.write().expect("cores") = discovered;
+        self.component_probe.lock().expect("components").0 = None;
     }
 
     pub fn version_info(&self) -> VersionInfo {
@@ -616,13 +659,20 @@ impl App {
                     .with_detail("未找到 sing-box 内核".to_owned()),
             );
         }
+        let tun_available = self
+            .component_probe
+            .lock()
+            .expect("components")
+            .1
+            .unwrap_or(true)
+            && singport_platform::tun::provisioned();
         Ok(AppSnapshot {
             version: self.version_info(),
             connection,
-            tun_available: singport_platform::tun::provisioned(),
+            tun_available,
             tun_supported: singport_platform::tun::supported(),
-            tun_deployable: cfg!(windows),
-            tun_rule_routing: singport_platform::tun::rule_routing_ready(),
+            tun_deployable: self.bundled_cores.is_some() && singport_platform::tun::supported(),
+            tun_rule_routing: tun_available && singport_platform::tun::rule_routing_ready(),
             system_proxy_available: singport_platform::proxy::system_proxy_supported(),
             settings: settings.view(self.settings_revision.load(Ordering::Relaxed)),
             active_node,
@@ -637,6 +687,19 @@ impl App {
     /// One traffic tick: read the control API, persist totals, emit. The
     /// first tick after a Rule or Direct connection also runs the node probe.
     pub async fn poll_traffic(&self) -> Option<TrafficView> {
+        let value = self.poll_counters().await;
+        let key = {
+            let s = self.session.lock().expect("session");
+            s.api_port().map(|p| (p, s.api_secret().to_owned()))
+        };
+        if let Some((port, secret)) = key {
+            self.probe_node(port, &secret).await;
+        }
+        value
+    }
+
+    /// Desktop pump; the independent monitor owns all of its network probes.
+    pub async fn poll_counters(&self) -> Option<TrafficView> {
         if self.check_kernel_exit().await {
             return None;
         }
@@ -690,7 +753,7 @@ impl App {
         };
         // Emit this tick before waiting on the node probe, so the probe can
         // never hold back the traffic update or the next tick.
-        let view = match recorded {
+        match recorded {
             Some((view, (down, up), prune)) => {
                 {
                     let db = self.db.lock().expect("db");
@@ -705,9 +768,7 @@ impl App {
                 Some(view)
             }
             None => None,
-        };
-        self.probe_node(port, &secret).await;
-        view
+        }
     }
 
     /// The node probe a Rule or Direct connection owes: one request through

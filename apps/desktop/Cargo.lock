@@ -3282,8 +3282,10 @@ dependencies = [
 name = "singport-desktop"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
+ "sha2",
  "singport-app",
  "singport-domain",
  "singport-ipc",
@@ -3293,6 +3295,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "tracing",
  "uuid",

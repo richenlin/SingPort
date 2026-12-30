@@ -56,6 +56,9 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
             "final":"bridge"}
     });
     let mut config = config;
+    if let Some(ip) = request.doh {
+        config["dns"]["servers"][0]["server"] = serde_json::json!(ip);
+    }
     if let Some(password) = &request.bridge_password {
         config["outbounds"][0]["username"] = serde_json::json!("tun");
         config["outbounds"][0]["password"] = serde_json::json!(password);
@@ -89,13 +92,19 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
         inbound["interface_name"] = serde_json::json!(singport_platform::tun::INTERFACE);
         inbound["strict_route"] = serde_json::json!(true);
     }
-    #[cfg(target_os = "macos")]
     if let Some(rules) = &request.rules {
         use singport_platform::tun::{TunRuleAction, TunRuleTarget};
 
         // Re-evaluate rules per UDP destination, even on a shared source socket.
         config["inbounds"][0]["udp_mapping"] = serde_json::json!("address_and_port_dependent");
-        config["outbounds"][0]["bind_interface"] = serde_json::json!("lo0");
+        #[cfg(target_os = "macos")]
+        {
+            config["outbounds"][0]["bind_interface"] = serde_json::json!("lo0");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            config["outbounds"][0]["bind_interface"] = serde_json::json!("lo");
+        }
         config["outbounds"]
             .as_array_mut()
             .expect("fixed outbounds")
@@ -117,6 +126,9 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
                 TunRuleTarget::Domain(target) => value["domain"] = serde_json::json!([target]),
                 TunRuleTarget::DomainSuffix(target) => {
                     value["domain_suffix"] = serde_json::json!([target])
+                }
+                TunRuleTarget::DomainSuffixList(values) => {
+                    value["domain_suffix"] = serde_json::json!(values)
                 }
                 TunRuleTarget::IpCidr(target) => value["ip_cidr"] = serde_json::json!([target]),
             }
@@ -524,6 +536,7 @@ mod tests {
     #[test]
     fn platform_configuration_keeps_the_privileged_bridge_narrow() {
         let request = TunRequest {
+            doh: None,
             socks_port: 10808,
             bridge_password: None,
             upstream: "192.0.2.99".parse().unwrap(),
@@ -567,6 +580,7 @@ mod tests {
     #[test]
     fn authenticated_handoff_only_sets_credentials_on_the_socks_outbound() {
         let request = TunRequest {
+            doh: None,
             socks_port: 10814,
             upstream: "192.0.2.99".parse().unwrap(),
             bridge_password: Some("a".repeat(32)),
@@ -583,6 +597,7 @@ mod tests {
     #[test]
     fn lan_direct_switch_controls_the_private_route_exclusions() {
         let mut request = TunRequest {
+            doh: None,
             socks_port: 10808,
             bridge_password: None,
             upstream: "192.0.2.99".parse().unwrap(),
@@ -647,6 +662,7 @@ mod tests {
     #[test]
     fn rule_mode_routes_before_the_socks_bridge_and_defaults_to_direct() {
         let mut request = TunRequest {
+            doh: None,
             socks_port: 10808,
             bridge_password: Some("a".repeat(32)),
             upstream: "192.0.2.99".parse().unwrap(),
@@ -683,6 +699,7 @@ mod tests {
     fn installed_sing_box_accepts_the_generated_bridge_config() {
         let core = std::env::var_os("SINGPORT_TEST_SING_BOX").expect("core executable");
         let request = TunRequest {
+            doh: None,
             socks_port: 10808,
             bridge_password: None,
             upstream: "192.0.2.99".parse().unwrap(),
@@ -693,8 +710,23 @@ mod tests {
         #[cfg(target_os = "macos")]
         let requests = {
             let mut rule_request = requests[0].clone();
-            rule_request.rules = Some(scoped_rules());
+            let mut table = scoped_rules();
+            table.push(singport_platform::tun::TunRule {
+                applications: vec![],
+                process_names: vec![],
+                action: singport_platform::tun::TunRuleAction::Proxy,
+                target: singport_platform::tun::TunRuleTarget::DomainSuffixList(
+                    (0..6788).map(|i| format!("s{i}.test")).collect(),
+                ),
+            });
+            rule_request.doh = Some("1.0.0.1".parse().unwrap());
+            rule_request.rules = Some(table);
             rule_request.bridge_password = Some("a".repeat(32));
+            rule_request.validate().unwrap();
+            assert_eq!(
+                bridge_config(&rule_request)["dns"]["servers"][0]["server"],
+                "1.0.0.1"
+            );
             [requests, vec![rule_request]].concat()
         };
         let dir = tempfile::tempdir().unwrap();

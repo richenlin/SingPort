@@ -24,8 +24,8 @@ pub use settings::{
     SettingsPatch, SettingsView, StartupSettings, SubscriptionSettings,
 };
 pub use snapshot::{
-    AppSnapshot, ConnectionPhase, ConnectionState, LanEndpoint, NodeProbe, NodeProbeStatus,
-    RoutingPolicy, TakeoverMode, TrafficView,
+    AppSnapshot, ConnectionPhase, ConnectionState, HealthView, LanEndpoint, NodeProbe,
+    NodeProbeStatus, RoutingPolicy, TakeoverMode, TrafficView,
 };
 pub use views::{
     CoreStatus, ImportFailure, ImportReport, LatencyMethod, LatencyResult, LatencyView, NodeView,

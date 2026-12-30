@@ -99,6 +99,9 @@ pub(crate) struct SessionRuntime {
     attempted_policy: Option<RoutingPolicy>,
     routing_warnings: Vec<String>,
     pub(crate) node_probe: Option<NodeProbe>,
+    active_node: String,
+    pub(crate) active_rules: std::sync::Arc<[singport_config::CustomRule]>,
+    pub(crate) health: Option<singport_ipc::HealthView>,
     /// A Rule or Direct connection owes the user one node probe; the next
     /// traffic tick pays it.
     pub(crate) probe_pending: bool,
@@ -146,6 +149,9 @@ impl SessionRuntime {
             attempted_policy: None,
             routing_warnings: Vec::new(),
             node_probe: None,
+            health: None,
+            active_node: String::new(),
+            active_rules: Default::default(),
             probe_pending: false,
             probe_udp: false,
             probe: None,
@@ -194,6 +200,25 @@ impl SessionRuntime {
         self.policy = policy;
     }
 
+    pub(crate) fn same_node(&self, profile: &Profile) -> bool {
+        self.profile_id == Some(profile.id)
+            && self.active_node
+                == singport_domain::fingerprint::fingerprint(profile, self.api_secret.as_bytes())
+    }
+    pub(crate) fn safe_manual_candidate(&self, candidate: &PreparedSession) -> bool {
+        self.phase == ConnectionPhase::Connected
+            && self.mode == TakeoverMode::Manual
+            && self.snapshot.is_none()
+            && self.tun.is_none()
+            && self.lan.is_none()
+            && self.same_node(&candidate.plan.profile)
+            && self.actual_policy == Some(candidate.actual_policy)
+            && self.inbound_port == Some(candidate.plan.inbound.port)
+            && !candidate.needs_pac
+            && candidate.tun_request.is_none()
+            && self.active_rules.as_ref() == candidate.plan.rules.as_slice()
+    }
+
     pub(crate) fn api_port(&self) -> Option<u16> {
         self.api_port
     }
@@ -239,6 +264,17 @@ impl SessionRuntime {
             inbound_port: self.inbound_port,
             api_port: self.api_port,
             node_probe: self.node_probe.clone(),
+            health: self.health.clone().map(|mut v| {
+                if v.next_secs > 0
+                    && v.checked.is_some_and(|at| {
+                        (Utc::now() - at).num_seconds() > i64::from(v.next_secs) * 2
+                    })
+                {
+                    v.state = "stale".into();
+                    v.action.clear();
+                }
+                v
+            }),
             started_at: self.started_at,
             takeover_applied: self.takeover_applied,
             lan: self.lan.as_ref().map(|lan| singport_ipc::LanEndpoint {
@@ -404,6 +440,9 @@ impl App {
             session.actual_policy = None;
             session.routing_warnings.clear();
             session.node_probe = None;
+            session.health = None;
+            session.active_node.clear();
+            session.active_rules = Default::default();
             session.probe_pending = false;
             session.probe = None;
             session.allow_global_fallback = false;
@@ -426,6 +465,25 @@ impl App {
         }
     }
 
+    /// Build and check a candidate without installing a lease or replacing the current session.
+    pub async fn preview_tun(&self, profile_id: Uuid) -> Result<serde_json::Value, Problem> {
+        let request = ConnectionRequest {
+            profile_id,
+            mode: TakeoverMode::Tun,
+            policy: RoutingPolicy::Rule,
+            allow_tun_global_fallback: false,
+        };
+        let prepared = self.prepare_session(&request, &self.settings()).await?;
+        let tun = prepared
+            .tun_request
+            .ok_or_else(|| Problem::config("缺少 TUN 配置"))?;
+        let groups = tun.rules.as_ref().map_or(0, Vec::len);
+        let bytes = serde_json::to_vec(&tun).map_err(error::internal)?.len();
+        Ok(
+            serde_json::json!({"protocol":if singport_platform::tun::supports_lists(){"v4"}else{"v3"},"rules":prepared.plan.rules.len(),"groups":groups,"bytes":bytes,"fallback":prepared.needs_pac,"warnings":prepared.routing_warnings}),
+        )
+    }
+
     pub(crate) async fn prepare_session(
         &self,
         request: &ConnectionRequest,
@@ -441,6 +499,18 @@ impl App {
         downloaded: Option<&crate::pac_rules::Rules>,
     ) -> Result<PreparedSession, Problem> {
         let mode = normalize_mode(request.mode);
+        // Reject before a live switch disconnects the old proxy. A real
+        // transition holds op_lock through activation. Read-only previews
+        // also reserve the files while validating the candidate.
+        let _bridge = if mode == TakeoverMode::Tun {
+            Some(
+                self.tun_install
+                    .try_lock()
+                    .map_err(|_| Problem::config("正在安装 TUN 助手，请安装完成后再连接"))?,
+            )
+        } else {
+            None
+        };
         if matches!(mode, TakeoverMode::Pac | TakeoverMode::SystemProxy)
             && !singport_platform::proxy::system_proxy_supported()
         {
@@ -476,11 +546,22 @@ impl App {
         let core = singport_config::choose_core(&profile).map_err(error::from_config)?;
         // The kernel has to be known before the rules are resolved: only
         // sing-box can honour an application limit.
-        let enabled_rules = if request.policy == RoutingPolicy::Rule {
+        let mut enabled_rules = if request.policy == RoutingPolicy::Rule {
             self.db().enabled_rules().map_err(error::from_store)?
         } else {
             Vec::new()
         };
+        if enabled_rules
+            .iter()
+            .any(|r| r.applications.iter().any(|a| a.bundle.is_some()))
+        {
+            enabled_rules = tokio::task::spawn_blocking(move || {
+                crate::rules::expand_bundles(&mut enabled_rules)?;
+                Ok::<_, Problem>(enabled_rules)
+            })
+            .await
+            .map_err(error::internal)??;
+        }
         // Global and Direct do not read the PAC file. A corrupt cache is an
         // error, not an empty list.
         let cached = if request.policy == RoutingPolicy::Rule && downloaded.is_none() {
@@ -552,7 +633,25 @@ impl App {
         } else {
             None
         };
+        let mut doh = None;
+        if mode == TakeoverMode::Tun
+            && let Some(server) = settings.dns_servers().first()
+        {
+            let ip = server
+                .strip_prefix("https://")
+                .and_then(|s| {
+                    s.strip_suffix("/dns-query")
+                        .or_else(|| (!s.contains('/')).then_some(s))
+                })
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+            if singport_platform::tun::supports_lists() && ip.is_some() {
+                doh = ip;
+            } else if ip != Some(std::net::Ipv4Addr::new(1, 1, 1, 1)) {
+                routing_warnings.push("当前 TUN 助手仅支持公网 IPv4 的 HTTPS /dns-query；网关仍使用经节点的 1.1.1.1 DoH。".to_owned());
+            }
+        }
         let mut tun_request = tun_upstream.map(|upstream| singport_platform::tun::TunRequest {
+            doh,
             socks_port: bridge.as_ref().map_or(inbound_port, |(port, _)| *port),
             bridge_password: bridge.as_ref().map(|(_, password)| password.clone()),
             upstream,
@@ -609,6 +708,18 @@ impl App {
                     Problem::new(ErrorCode::PermissionDenied.as_str(), false)
                         .with_detail(format!("Windows TUN 组件校验失败，请修复安装。{cause}"))
                 })?;
+        }
+        if let Some(tun) = &tun_request
+            && let Some(table) = &tun.rules
+        {
+            self.logs.info(
+                "routing",
+                format!(
+                    "TUN 规则预检：{} 组，{} / 131072 字节",
+                    table.len(),
+                    serde_json::to_vec(tun).map_err(error::internal)?.len()
+                ),
+            );
         }
         let api_port = auxiliary_port(10812, &reserved, &owned)?;
         reserved.push(api_port);
@@ -1033,6 +1144,11 @@ impl App {
             session.api_secret = plan.api.secret;
             session.owned_ports = ports;
             session.started_at = Some(Utc::now());
+            self.journal.start(
+                mode,
+                actual_policy,
+                crate::diagnostics::uses_udp(&plan.profile),
+            );
             session.takeover_applied = takeover_applied;
             session.takeover_error = takeover_error;
             session.error = None;
@@ -1047,6 +1163,12 @@ impl App {
             // Rule and Direct do not verify the node before "connected";
             // they owe one non-blocking probe instead.
             session.node_probe = None;
+            session.health = None;
+            session.active_node = singport_domain::fingerprint::fingerprint(
+                &plan.profile,
+                session.api_secret.as_bytes(),
+            );
+            session.active_rules = plan.rules.into();
             session.probe = Some((probe_port, probe_password));
             session.probe_udp = crate::diagnostics::uses_udp(&plan.profile);
             session.probe_pending = actual_policy != RoutingPolicy::Global;
@@ -1090,6 +1212,32 @@ impl App {
             ),
         );
         Ok(())
+    }
+
+    /// The privileged bridge has its own binary and its own sing-box. Only
+    /// reserve that pair while the user responds to the authorization prompt.
+    /// Serialize the initial check with session replacement, then release
+    /// op_lock so a normal proxy can still disconnect, exit or report failure.
+    pub async fn tun_install_guard(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, Problem> {
+        let _operation = self.op_lock.lock().await;
+        let session = self.session.lock().expect("session");
+        if session.tun.is_some()
+            || (session.phase == ConnectionPhase::Connected && session.mode == TakeoverMode::Tun)
+        {
+            return Err(Problem::config(
+                "TUN 助手仍在使用，请先断开 TUN 或完成网络恢复",
+            ));
+        }
+        if matches!(
+            session.phase,
+            ConnectionPhase::Connecting | ConnectionPhase::Disconnecting
+        ) {
+            return Err(Problem::config("正在切换连接，请稍后再安装 TUN 助手"));
+        }
+        self.tun_install
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Problem::config("正在安装 TUN 助手，请稍候"))
     }
 
     /// Keep session operations serialized until a verified maintenance
@@ -1144,7 +1292,9 @@ impl App {
             session.attempted_policy = None;
             session.takeover_applied = false;
             session.inbound_port = None;
-            session.api_port = None;
+            if session.api_port.take().is_some() {
+                self.journal.note(crate::journal::Event::Stopped);
+            }
             session.owned_ports.clear();
             session.samples.clear();
             session.traffic_probe = None;
@@ -1156,6 +1306,9 @@ impl App {
             session.actual_policy = None;
             session.routing_warnings.clear();
             session.node_probe = None;
+            session.health = None;
+            session.active_node.clear();
+            session.active_rules = Default::default();
             session.probe_pending = false;
             session.probe = None;
             session.allow_global_fallback = false;
@@ -1301,12 +1454,14 @@ impl App {
                 .as_mut()
                 .is_some_and(singport_platform::tun::TunLease::exited)
             {
+                self.journal.note(crate::journal::Event::GatewayExit);
                 Some(Problem::network("TUN helper 已退出"))
             } else {
                 session
                     .process
                     .as_mut()
                     .and_then(KernelProcess::exit_error)
+                    .inspect(|_| self.journal.note(crate::journal::Event::KernelExit))
                     .map(error::from_engine)
             }
         };
@@ -1449,6 +1604,47 @@ fn normalize_mode(mode: TakeoverMode) -> TakeoverMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tun_install_is_independent_of_the_user_core_and_never_replaces_a_live_bridge() {
+        let app = crate::test_support::temp_app();
+        for mode in [TakeoverMode::Manual, TakeoverMode::SystemProxy] {
+            {
+                let mut s = app.session.lock().unwrap();
+                s.phase = ConnectionPhase::Connected;
+                s.profile_id = Some(Uuid::new_v4());
+                s.mode = mode;
+                s.inbound_port = Some(10810);
+            }
+            assert!(app.component_guard(true).await.is_err());
+            let install = app.tun_install_guard().await.unwrap();
+            assert!(app.op_lock.try_lock().is_ok());
+            assert!(app.tun_install_guard().await.is_err());
+            let mut switch = app.active_request().unwrap();
+            switch.mode = TakeoverMode::Tun;
+            let error = app.connect(switch).await.unwrap_err();
+            assert!(error.detail.unwrap().contains("正在安装 TUN"));
+            let current = app.session.lock().unwrap().connection_state();
+            assert_eq!(current.phase, ConnectionPhase::Connected);
+            assert_eq!(current.mode, mode);
+            assert_eq!(current.inbound_port, Some(10810));
+            drop(install);
+            assert!(app.tun_install_guard().await.is_ok());
+        }
+        app.session.lock().unwrap().mode = TakeoverMode::Tun;
+        for phase in [
+            ConnectionPhase::Connected,
+            ConnectionPhase::Connecting,
+            ConnectionPhase::Disconnecting,
+        ] {
+            app.session.lock().unwrap().phase = phase;
+            assert!(app.tun_install_guard().await.is_err());
+        }
+        for phase in [ConnectionPhase::Disconnected, ConnectionPhase::Failed] {
+            app.session.lock().unwrap().phase = phase;
+            assert!(app.tun_install_guard().await.is_ok());
+        }
+    }
 
     #[tokio::test]
     async fn rejected_candidates_do_not_touch_the_live_session_or_persist_settings() {

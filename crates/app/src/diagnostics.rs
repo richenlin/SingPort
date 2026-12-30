@@ -36,7 +36,7 @@ impl ProbeLog {
         }
     }
 
-    fn read_reason(&self, udp: bool) -> Option<&'static str> {
+    pub(crate) fn read_reason(&self, udp: bool) -> Option<&'static str> {
         let mut f = std::fs::File::open(&self.file).ok()?;
         let end = f.metadata().ok()?.len();
         if end <= self.start || self.destination.is_empty() {

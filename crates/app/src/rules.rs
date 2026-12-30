@@ -427,6 +427,24 @@ pub(crate) fn normalize_applications(
     }
     let mut normalized = Vec::with_capacity(items.len());
     for item in items {
+        if let Some(bundle) = &item.bundle {
+            let root = std::path::Path::new(bundle);
+            if !bundle.starts_with('/')
+                || !bundle.ends_with(".app")
+                || bundle.len() > 4096
+                || bundle.chars().any(char::is_control)
+                || root
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                || !item.path.as_ref().is_some_and(|path| {
+                    std::path::Path::new(path)
+                        .parent()
+                        .is_some_and(|parent| parent == root.join("Contents/MacOS"))
+                })
+            {
+                return Err(Problem::config("无效的应用包来源"));
+            }
+        }
         match (item.path.as_deref(), item.name.as_deref()) {
             (Some(path), None) => {
                 let valid_path = (path.starts_with('/')
@@ -441,7 +459,7 @@ pub(crate) fn normalize_applications(
                 if !valid_path {
                     return Err(Problem::config("规则包含无效的应用路径"));
                 }
-                normalized.push(RuleApplication::from_path(path));
+                normalized.push(item.clone());
             }
             (None, Some(name)) => {
                 let trimmed = name.trim();
@@ -484,6 +502,39 @@ pub(crate) fn kernel_process_path(canonical: &str) -> String {
     canonical.to_owned()
 }
 
+/// Re-expand only explicit bundle selectors. Never drop a failed predicate.
+pub(crate) fn expand_bundles(rows: &mut [singport_store::RuleRow]) -> Result<(), Problem> {
+    for row in rows {
+        if !row.applications.iter().any(|a| a.bundle.is_some()) {
+            continue;
+        }
+        let mut expanded = std::collections::BTreeSet::new();
+        for item in normalize_applications(&row.applications)? {
+            if let Some(source) = &item.bundle {
+                let path = std::path::Path::new(source);
+                if !cfg!(target_os = "macos")
+                    || !path.is_dir()
+                    || path.canonicalize().ok().as_deref() != Some(path)
+                {
+                    return Err(Problem::config(
+                        "应用包已移动或不可用，请重新选择应用或停用该规则",
+                    ));
+                }
+                expanded.extend(inspect_rule_applications(path)?);
+            } else {
+                expanded.insert(item);
+            }
+            if expanded.len() > 32 {
+                return Err(Problem::config(
+                    "应用包展开后超过 32 个条件，请改选具体进程",
+                ));
+            }
+        }
+        row.applications = expanded.into_iter().collect();
+    }
+    Ok(())
+}
+
 /// Resolve native picker selections into path matchers. A bundle offers its
 /// main executable and nested app helpers; the user may add name matchers for
 /// the same rule in the editor.
@@ -491,9 +542,18 @@ pub fn inspect_rule_applications(path: &std::path::Path) -> Result<Vec<RuleAppli
     #[cfg(target_os = "macos")]
     if path.is_dir() && path.extension().is_some_and(|ext| ext == "app") {
         let bundle = path.canonicalize().map_err(error::internal)?;
+        let contents = bundle.join("Contents");
+        if contents.canonicalize().ok().as_ref() != Some(&contents) {
+            return Err(Problem::config("应用包目录已移动或包含外部链接"));
+        }
         let main = bundle_executable(&bundle)?;
         let mut applications = vec![executable_application(&main)?];
-        collect_bundle_helpers(&bundle, &bundle.join("Contents"), 8, &mut applications);
+        collect_bundle_helpers(&bundle, &bundle.join("Contents"), 10, &mut applications);
+        if applications.len() > 32 {
+            return Err(Problem::config(
+                "应用包内程序超过 32 个，请选择具体可执行文件",
+            ));
+        }
         return Ok(applications);
     }
 
@@ -540,13 +600,31 @@ fn bundle_executable(bundle: &std::path::Path) -> Result<std::path::PathBuf, Pro
     let name = std::str::from_utf8(&output.stdout)
         .unwrap_or_default()
         .trim_end();
-    let executable = std::path::Path::new(name);
-    if !output.status.success()
-        || !matches!(
-            executable.components().next(),
-            Some(std::path::Component::Normal(_))
-        )
-        || executable.components().count() != 1
+    // Some Electron helpers omit CFBundleExecutable. Only accept a
+    // same-stem file in Contents/MacOS, with a valid manifest. Do not pick
+    // an arbitrary first executable, and never follow a fallback symlink.
+    let executable = if output.status.success() {
+        std::path::Path::new(name)
+    } else {
+        let stem = bundle
+            .file_stem()
+            .ok_or_else(|| Problem::config("应用包名称无效"))?;
+        let file = bundle.join("Contents/MacOS").join(stem);
+        if !file.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !std::process::Command::new("/usr/bin/plutil")
+                .arg("-lint")
+                .arg(bundle.join("Contents/Info.plist"))
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            return Err(Problem::config("应用包未声明有效的主程序"));
+        }
+        std::path::Path::new(stem)
+    };
+    if !matches!(
+        executable.components().next(),
+        Some(std::path::Component::Normal(_))
+    ) || executable.components().count() != 1
     {
         return Err(Problem::config("应用包未声明有效的主程序"));
     }
@@ -577,8 +655,23 @@ fn collect_bundle_helpers(
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_unstable_by_key(|entry| entry.file_name());
     for entry in entries {
-        if applications.len() >= 32 {
+        if applications.len() > 32 {
             break;
+        }
+        // Include bundled command-line runtimes but never a system-wide name
+        // matcher. Ignore aliases, scripts and links outside this bundle.
+        if matches!(
+            entry.file_name().to_str(),
+            Some("node" | "nodejs" | "codex" | "cursor" | "bun" | "deno")
+        ) && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && let Ok(app) = executable_application(&entry.path())
+            && app
+                .path
+                .as_ref()
+                .is_some_and(|s| std::path::Path::new(s).starts_with(bundle))
+            && !applications.contains(&app)
+        {
+            applications.push(app);
         }
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
@@ -594,7 +687,12 @@ fn collect_bundle_helpers(
         {
             applications.push(application);
         }
-        collect_bundle_helpers(bundle, &path, depth - 1, applications);
+        if !matches!(
+            entry.file_name().to_str(),
+            Some(".git" | "_CodeSignature" | "locales")
+        ) {
+            collect_bundle_helpers(bundle, &path, depth - 1, applications);
+        }
     }
 }
 
@@ -663,6 +761,17 @@ pub(crate) fn rule_inactive_reason(
     lan_direct: bool,
 ) -> Option<String> {
     use singport_store::{RuleAction, RuleKind};
+    if !row.applications.is_empty()
+        && row.applications.iter().all(|a| {
+            a.name.is_none()
+                && a.bundle
+                    .as_ref()
+                    .or(a.path.as_ref())
+                    .is_some_and(|path| !std::path::Path::new(path).exists())
+        })
+    {
+        return Some("已选应用路径不可用，请重新选择应用".into());
+    }
     match row.kind {
         RuleKind::Process => {
             Some("旧 process 规则不再下发，请在应用条件里用「进程名」或「路径」匹配".into())
@@ -763,10 +872,33 @@ mod tests {
         bundle(&second, "Client");
         bundle(&helper, "Client Helper");
 
+        fs::write(
+            helper.join("Contents/Info.plist"),
+            r#"<plist version="1.0"><dict/></plist>"#,
+        )
+        .unwrap();
         let first_items = inspect_rule_applications(&first).unwrap();
         let second_items = inspect_rule_applications(&second).unwrap();
         let helper_items = inspect_rule_applications(&helper).unwrap();
         assert_eq!(first_items.len(), 2);
+        let root = first.canonicalize().unwrap();
+        let mut selection = first_items[0].clone();
+        selection.bundle = Some(root.to_str().unwrap().to_owned());
+        let app = crate::test_support::temp_app();
+        app.add_rule_for_applications("domain", "*", "proxy", &[selection])
+            .unwrap();
+        let mut rows = app.db().enabled_rules().unwrap();
+        fs::create_dir_all(root.join("Contents/Resources")).unwrap();
+        fs::copy("/usr/bin/true", root.join("Contents/Resources/node")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", root.join("Contents/Resources/bun")).unwrap();
+        super::expand_bundles(&mut rows).unwrap();
+        assert_eq!(rows[0].applications.len(), 3);
+        assert!(
+            rows[0]
+                .applications
+                .iter()
+                .all(|a| Path::new(a.path.as_ref().unwrap()).starts_with(&root))
+        );
         assert_eq!(second_items.len(), 1);
         assert_eq!(first_items[1], helper_items[0]);
         assert_ne!(first_items[0], second_items[0]);
@@ -870,6 +1002,7 @@ mod tests {
         }
         assert!(
             normalize_applications(&[RuleApplication {
+                bundle: None,
                 path: Some("/opt/app".into()),
                 name: Some("app".into())
             }])

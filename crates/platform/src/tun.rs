@@ -247,6 +247,29 @@ mod tests {
     }
 
     #[test]
+    fn compact_table_is_bounded_and_never_application_scoped() {
+        let mut req: TunRequest = serde_json::from_value(serde_json::json!({
+            "socks_port":10808,"upstream":"192.0.2.1","bridge_password":"a".repeat(32),
+            "rules":[{"target":{"domain-suffix-list":vec!["x.test";8192]},"action":"proxy"}]
+        }))
+        .unwrap();
+        assert!(req.validate_for(true).is_ok());
+        let r = &mut req.rules.as_mut().unwrap()[0];
+        r.applications.push("/app".into());
+        assert!(!r.valid());
+        r.applications.clear();
+        r.target = TunRuleTarget::DomainSuffixList(vec!["".into()]);
+        assert!(!r.valid());
+        r.target = TunRuleTarget::DomainSuffixList(vec!["foo..bar".into()]);
+        assert!(!r.valid());
+        r.target = TunRuleTarget::DomainSuffixList(vec!["x.test".into(); 8193]);
+        assert!(req.validate_for(true).is_err());
+        req.rules = Some(vec![]);
+        req.doh = Some("127.0.0.1".parse().unwrap());
+        assert!(req.validate_for(true).is_err());
+    }
+
+    #[test]
     fn rule_bounds_accept_windows_paths_and_the_exact_limit_and_reject_overflow() {
         let rule = |count: usize| -> Vec<TunRule> {
             (0..count)
@@ -259,6 +282,7 @@ mod tests {
                 .collect()
         };
         let request = |rules: Vec<TunRule>| TunRequest {
+            doh: None,
             socks_port: 10808,
             bridge_password: Some("a".repeat(32)),
             upstream: "192.0.2.1".parse().unwrap(),
@@ -330,7 +354,33 @@ en0: flags=8863
     }
 }
 
-pub const RULE_ROUTING_SUPPORTED: bool = cfg!(target_os = "macos");
+// Unverified platforms must opt in at build time on BOTH sides of the lease.
+pub const RULE_ROUTING_SUPPORTED: bool = cfg!(target_os = "macos")
+    || (cfg!(any(windows, target_os = "linux"))
+        && matches!(option_env!("SINGPORT_TEST_TUN_RULES_BUILD"),Some(v) if matches!(v.as_bytes(),b"1")));
+pub const MAX_SUFFIXES: usize = 8192;
+pub const LIST_CAPABILITY: &str = "tun-rules-v4";
+
+pub fn supports_lists() -> bool {
+    if !RULE_ROUTING_SUPPORTED || !provisioned() {
+        return false;
+    }
+    #[cfg(windows)]
+    if windows::validate_install().is_err() {
+        return false;
+    }
+    let mut command = std::process::Command::new(HELPER);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    #[cfg(unix)]
+    command.env_clear();
+    command.arg("tun-features").output().is_ok_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == LIST_CAPABILITY
+    })
+}
 pub const RULE_CAPABILITY: &str = "tun-rules-v3";
 pub const GLOBAL_CAPABILITY: &str = "tun-global-v3";
 pub const MAX_RULES: usize = 256;
@@ -345,7 +395,7 @@ pub fn rule_routing_ready() -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        RULE_ROUTING_SUPPORTED
+        supports_lists()
     }
 }
 
@@ -376,10 +426,11 @@ pub enum TunRuleTarget {
     Any,
     Domain(String),
     DomainSuffix(String),
+    DomainSuffixList(Vec<String>),
     IpCidr(String),
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TunRuleAction {
     Proxy,
@@ -396,6 +447,23 @@ impl TunRule {
                     && value.len() <= 253
                     && value.bytes().all(|byte| {
                         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')
+                    })
+            }
+            TunRuleTarget::DomainSuffixList(values) => {
+                self.applications.is_empty()
+                    && self.process_names.is_empty()
+                    && !values.is_empty()
+                    && values.len() <= MAX_SUFFIXES
+                    && values.iter().all(|value| {
+                        !value.is_empty()
+                            && value.len() <= 253
+                            && value.split('.').all(|label| {
+                                !label.is_empty()
+                                    && label.len() <= 63
+                                    && label.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+                                    })
+                            })
                     })
             }
             TunRuleTarget::IpCidr(value) => {
@@ -441,6 +509,9 @@ fn default_lan_direct() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunRequest {
+    /// Only numeric, public DoH endpoints via the unprivileged bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doh: Option<std::net::Ipv4Addr>,
     pub socks_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_password: Option<String>,
@@ -461,6 +532,16 @@ impl TunRequest {
     /// Read-only checks for the calling app. Repeat them at lease creation.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn check_installation(&self) -> Result<(), PlatformError> {
+        if (self.doh.is_some()
+            || self
+                .rules
+                .iter()
+                .flatten()
+                .any(|r| matches!(r.target, TunRuleTarget::DomainSuffixList(_))))
+            && !supports_lists()
+        {
+            return Err(PlatformError::Unsupported("请在设置 → 内核更新 TUN 助手"));
+        }
         if !provisioned() {
             return Err(PlatformError::PermissionDenied(
                 "请由管理员部署 TUN helper 与专用内核".into(),
@@ -481,6 +562,24 @@ impl TunRequest {
     }
 
     fn validate_for(&self, supports_rules: bool) -> Result<(), PlatformError> {
+        if self.doh.is_some_and(|ip| {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.octets()[0] == 0
+                || ip.octets()[0] >= 240
+                || ip == self.upstream
+                || matches!(
+                    ip.octets(),
+                    [100, 64..=127, _, _] | [198, 18..=19, _, _] | [192, 0, 0, _]
+                )
+        }) {
+            return Err(PlatformError::InvalidState("TUN DoH 地址无效".into()));
+        }
         if self.socks_port < 1024
             || self.upstream.is_unspecified()
             || self.upstream.is_multicast()
@@ -501,7 +600,16 @@ impl TunRequest {
             if !supports_rules {
                 return Err(PlatformError::Unsupported("此平台的 TUN 暂只支持全局代理"));
             }
-            if rules.len() > MAX_RULES
+            let suffixes: usize = rules
+                .iter()
+                .map(|r| match &r.target {
+                    TunRuleTarget::DomainSuffixList(v) => v.len(),
+                    TunRuleTarget::DomainSuffix(_) => 1,
+                    _ => 0,
+                })
+                .sum();
+            if suffixes > MAX_SUFFIXES
+                || rules.len() > MAX_RULES
                 || rules.iter().any(|rule| !rule.valid())
                 || serde_json::to_vec(self)
                     .map_err(std::io::Error::other)?
