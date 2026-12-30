@@ -135,6 +135,10 @@ pub fn default_bypass() -> Vec<String> {
 pub struct ServiceProxyState {
     /// Network service name, e.g. `Wi-Fi`.
     pub service: String,
+    /// macOS retains disabled HTTP, HTTPS and SOCKS endpoints. They must
+    /// never count as active slots when testing takeover ownership.
+    #[serde(default)]
+    pub disabled_local: [Option<ProxyEndpoint>; 3],
     pub enabled: bool,
     pub http: Option<ProxyEndpoint>,
     pub https: Option<ProxyEndpoint>,
@@ -314,15 +318,16 @@ impl MacOsSystemProxy {
     }
 
     fn read_service(&self, service: &str) -> Result<ServiceProxyState, PlatformError> {
-        let http = self.read_endpoint("-getwebproxy", service)?;
-        let https = self.read_endpoint("-getsecurewebproxy", service)?;
-        let socks = self.read_endpoint("-getsocksfirewallproxy", service)?;
+        let (http, saved_http) = self.read_endpoint("-getwebproxy", service)?;
+        let (https, saved_https) = self.read_endpoint("-getsecurewebproxy", service)?;
+        let (socks, saved_socks) = self.read_endpoint("-getsocksfirewallproxy", service)?;
         let (auto_url, auto_enabled) = self.read_auto(service)?;
         let enabled = http.is_some() || https.is_some() || socks.is_some() || auto_enabled;
         let mut bypass = self.read_bypass(service)?;
         bypass.sort();
         Ok(ServiceProxyState {
             service: service.to_owned(),
+            disabled_local: [saved_http, saved_https, saved_socks],
             enabled,
             http,
             https,
@@ -337,7 +342,7 @@ impl MacOsSystemProxy {
         &self,
         getter: &str,
         service: &str,
-    ) -> Result<Option<ProxyEndpoint>, PlatformError> {
+    ) -> Result<(Option<ProxyEndpoint>, Option<ProxyEndpoint>), PlatformError> {
         let output = self.run(&[getter, service])?;
         if !output.ok() {
             return Err(command_error(
@@ -350,21 +355,33 @@ impl MacOsSystemProxy {
             .stdout
             .lines()
             .any(|line| line.trim().eq_ignore_ascii_case("Enabled: Yes"));
-        if !enabled {
-            return Ok(None);
-        }
-        if output.stdout.lines().any(|line| {
+        let authenticated = output.stdout.lines().any(|line| {
             line.split_once(':').is_some_and(|(key, value)| {
                 key.trim() == "Authenticated Proxy Enabled" && matches!(value.trim(), "1" | "Yes")
             })
-        }) {
+        });
+        if !enabled {
+            // networksetup can enable a slot while restoring its address.
+            // Never briefly activate a dormant external or authenticated proxy.
+            let saved = parse_proxy_output(&output.stdout).filter(|ep| {
+                !authenticated
+                    && ep
+                        .host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            });
+            return Ok((None, saved));
+        }
+        if authenticated {
             return Err(PlatformError::InvalidState(
                 "已有认证系统代理，无法安全备份其凭据；请改用本地端口模式".into(),
             ));
         }
-        parse_proxy_output(&output.stdout).map(Some).ok_or_else(|| {
-            PlatformError::InvalidState(format!("无法读取 {service} 的已启用代理地址"))
-        })
+        parse_proxy_output(&output.stdout)
+            .map(|ep| (Some(ep), None))
+            .ok_or_else(|| {
+                PlatformError::InvalidState(format!("无法读取 {service} 的已启用代理地址"))
+            })
     }
 
     fn read_bypass(&self, service: &str) -> Result<Vec<String>, PlatformError> {
@@ -696,7 +713,15 @@ impl SystemProxy for MacOsSystemProxy {
                         setter,
                         state_setter,
                         &previous.service,
-                        old_slot.as_ref(),
+                        old_slot.as_ref().or_else(|| {
+                            previous.disabled_local[index].as_ref().filter(|ep| {
+                                Some(*ep) != current_slot.as_ref()
+                                    && ep
+                                        .host
+                                        .parse::<std::net::IpAddr>()
+                                        .is_ok_and(|ip| ip.is_loopback())
+                            })
+                        }),
                         old_slot.is_some(),
                     )?;
                 }
@@ -724,6 +749,11 @@ impl SystemProxy for MacOsSystemProxy {
                 if (restored_slots[0] && observed.http != previous.http)
                     || (restored_slots[1] && observed.https != previous.https)
                     || (restored_slots[2] && observed.socks != previous.socks)
+                    || restored_slots.iter().enumerate().any(|(i, changed)| {
+                        *changed
+                            && previous.disabled_local[i].is_some()
+                            && observed.disabled_local[i] != previous.disabled_local[i]
+                    })
                     || (restore_bypass && observed.bypass != previous.bypass)
                     || (restore_pac
                         && (observed.auto_enabled != previous.auto_enabled
@@ -994,6 +1024,55 @@ mod tests {
     }
 
     #[test]
+    fn restore_disabled_loopback_keeps_address_and_off_state() {
+        let mut outputs = vec![];
+        for state in [false, true, false] {
+            if outputs.is_empty() || state {
+                outputs.push(out("Wi-Fi\n"));
+            }
+            outputs.push(out(&proxy_block(
+                "127.0.0.1",
+                if state { 1080 } else { 10810 },
+                state,
+            )));
+            outputs.extend((0..2).map(|_| out(&proxy_block("", 0, false))));
+            outputs.push(out("Enabled: No\n"));
+            outputs.push(out("localhost\n"));
+            if state {
+                outputs.extend([out(""), out("")]);
+            }
+        }
+        let runner = Arc::new(ScriptedRunner::new(outputs));
+        let proxy = MacOsSystemProxy::with_runner(runner.clone());
+        let before = proxy.capture().unwrap();
+        assert!(!before.is_enabled());
+        assert_eq!(
+            before.services[0].disabled_local[0],
+            Some(ProxyEndpoint::new("127.0.0.1", 10810))
+        );
+        let snapshot = TakeoverSnapshot {
+            services: before.services,
+            applied_endpoint: Some(ProxyEndpoint::new("127.0.0.1", 1080)),
+            applied_pac: None,
+            applied_at_ms: 0,
+            target: None,
+            native: None,
+        };
+        proxy.restore(&snapshot).unwrap();
+        let calls = runner.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(_, args)| args == &["-setwebproxy", "Wi-Fi", "127.0.0.1", "10810"])
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(_, args)| args == &["-setwebproxystate", "Wi-Fi", "off"])
+        );
+    }
+
+    #[test]
     fn restore_does_not_overwrite_a_changed_https_slot_or_bypass() {
         let runner = Arc::new(ScriptedRunner::new(vec![
             out("Wi-Fi\n"),
@@ -1017,6 +1096,7 @@ mod tests {
         MacOsSystemProxy::with_runner(runner.clone())
             .restore(&TakeoverSnapshot {
                 services: vec![ServiceProxyState {
+                    disabled_local: Default::default(),
                     service: "Wi-Fi".into(),
                     enabled: true,
                     http: Some(ProxyEndpoint::new("old.proxy", 8080)),
@@ -1053,6 +1133,7 @@ mod tests {
     fn snapshot_ownership_is_detected() {
         let snapshot = TakeoverSnapshot {
             services: vec![ServiceProxyState {
+                disabled_local: Default::default(),
                 service: "Wi-Fi".into(),
                 enabled: true,
                 http: Some(ProxyEndpoint::new("127.0.0.1", 7890)),
@@ -1070,6 +1151,7 @@ mod tests {
         };
         assert!(snapshot.owned_by(&ProxyEndpoint::new("127.0.0.1", 10808)));
         assert!(snapshot.still_applied(&[ServiceProxyState {
+            disabled_local: Default::default(),
             service: "Wi-Fi".into(),
             enabled: true,
             http: Some(ProxyEndpoint::new("127.0.0.1", 10808)),
@@ -1080,6 +1162,7 @@ mod tests {
             bypass: vec![],
         }]));
         assert!(!snapshot.still_applied(&[ServiceProxyState {
+            disabled_local: Default::default(),
             service: "Wi-Fi".into(),
             enabled: true,
             http: Some(ProxyEndpoint::new("127.0.0.1", 9090)),

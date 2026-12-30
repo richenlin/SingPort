@@ -1,6 +1,6 @@
 ; The application only elevates the bundle installed in the protected default directory.
 !macro NSIS_HOOK_PREINSTALL
-  StrCmp "$INSTDIR" "$PROGRAMFILES64\Singport" +2 0
+  StrCmp "$INSTDIR" "C:\Program Files\Singport" +2 0
   Abort "Windows TUN requires the default Singport installation directory in Program Files."
   ; Older guardians have no kill-on-close job. Let Restart Manager close the
   ; installed core while the guardian can still restore the system proxy.
@@ -11,7 +11,20 @@
   !insertmacro CheckIfAppIsRunning "$INSTDIR\singport-core-sing-box.exe" "${PRODUCTNAME}"
 !macroend
 
+!macro RequireSingportFile path
+  IfFileExists "$INSTDIR\${path}" +2 0
+  Abort "Missing Singport component: ${path}. Please reinstall."
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  !insertmacro RequireSingportFile "${MAINBINARYNAME}.exe"
+  !insertmacro RequireSingportFile "singport-core-sing-box.exe"
+  !insertmacro RequireSingportFile "libcronet.dll"
+  !insertmacro RequireSingportFile "windows-tun\singport-helper.exe"
+  !insertmacro RequireSingportFile "windows-tun\sing-box.exe"
+  !insertmacro RequireSingportFile "windows-tun\wintun.dll"
+  !insertmacro RequireSingportFile "windows-tun\bundle-v2.sha256"
+  !insertmacro RequireSingportFile "windows-tun\Wintun-LICENSE.txt"
   ; A split-token administrator can otherwise own the files under their user SID.
   nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /setowner *S-1-5-32-544'
   Pop $0

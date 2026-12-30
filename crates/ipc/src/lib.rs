@@ -74,6 +74,7 @@ pub mod commands {
     pub const CORES_INSTALL: &str = "cores_install";
 
     pub const RULES_LIST: &str = "rules_list";
+    pub const RULE_SAVE: &str = "rule_save";
     pub const RULE_ADD: &str = "rule_add";
     pub const RULE_SET_ENABLED: &str = "rule_set_enabled";
     pub const RULE_REMOVE: &str = "rule_remove";

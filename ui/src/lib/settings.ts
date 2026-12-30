@@ -1,4 +1,4 @@
-import type { SettingsGroupId, SettingsPatch, SettingsView } from "./types";
+import type { RuleApplication, SettingsGroupId, SettingsPatch, SettingsView } from "./types";
 import { forwardingError } from "./forwarding";
 
 export const defaultPacUrl = "https://raw.githubusercontent.com/2dust/v2rayN/master/v2rayN/ServiceLib/Sample/pac";
@@ -72,4 +72,15 @@ export function resolveDraft(settings: SettingsView, draft: SettingsDraft) {
     }
   }
   return { values, patches, count };
+}
+
+// Mirrors singport-store scope overlap for preview ordering and conflict hints.
+// Keep path identity strict unless one side explicitly selects a process name.
+export function ruleAppsOverlap(a: RuleApplication, b: RuleApplication): boolean {
+  const covers = (selector: RuleApplication, candidate: RuleApplication) => {
+    if (selector.name) return selector.name === (candidate.name ?? candidate.path?.split(/[\\/]/).pop());
+    return !!candidate.path && (selector.path === candidate.path ||
+      (!!selector.bundle && candidate.path.startsWith(selector.bundle + "/Contents/")));
+  };
+  return covers(a, b) || covers(b, a);
 }

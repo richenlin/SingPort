@@ -152,6 +152,10 @@ jobs:
         run: |
           $env:SINGPORT_TEST_SING_BOX = (Resolve-Path dist/singport-core-sing-box.exe).Path
           cargo test --locked -p singport-app --test windows_loopback_flow hysteria2_connection_failures -- --ignored
+      - name: Verify macOS PKG deployment and reinstallation
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: bash scripts/test-macos-tun-package.sh dist/Singport_*.pkg
       - name: Verify the installed Windows TUN bundle
         timeout-minutes: 10
         if: runner.os == 'Windows'

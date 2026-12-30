@@ -6,7 +6,7 @@
 #   dist/core-licenses/           kernel licence texts
 #   dist/windows-tun/             TUN helper bundle (Windows): deployable from the app
 #   dist/singport[.exe]           command line client
-#   dist/*.msi|*.dmg|*.exe|...    installers (bundled build)
+#   dist/*.msi|*.pkg|*.exe|...    installers (bundled build)
 #   dist/SHA256SUMS               checksums of the files above
 #
 # All build output lives in the root target/ directory (see .cargo/config.toml).
@@ -74,6 +74,9 @@ version=$(bash "$root/scripts/app-version.sh")
 args=(build --config "{\"version\":\"$version\"}")
 if (( bundle == 0 )); then
   args+=(--no-bundle)
+elif [[ $(uname -s) == Darwin ]]; then
+  # Finder drag-install cannot run the privileged TUN deployment step.
+  args+=(--bundles app)
 fi
 if (( ${#extra[@]} > 0 )); then
   args+=("${extra[@]}")
@@ -112,16 +115,21 @@ if [[ "$triple" == *-pc-windows-msvc ]]; then
 fi
 
 if (( bundle == 1 )); then
-  shopt -s nullglob
-  installers=(
-    target/release/bundle/dmg/*.dmg
-    target/release/bundle/msi/*.msi
-    target/release/bundle/nsis/*.exe
-    target/release/bundle/deb/*.deb
-    target/release/bundle/rpm/*.rpm
-    target/release/bundle/appimage/*.AppImage
-  )
-  shopt -u nullglob
+  if [[ "$triple" == *-apple-darwin ]]; then
+    pkg="target/release/bundle/pkg/Singport_${version}_${triple%%-*}.pkg"
+    bash scripts/package-macos-pkg.sh target/release/bundle/macos/Singport.app "$pkg"
+    installers=("$pkg")
+  else
+    shopt -s nullglob
+    installers=(
+      target/release/bundle/msi/*.msi
+      target/release/bundle/nsis/*.exe
+      target/release/bundle/deb/*.deb
+      target/release/bundle/rpm/*.rpm
+      target/release/bundle/appimage/*.AppImage
+    )
+    shopt -u nullglob
+  fi
   if (( ${#installers[@]} == 0 )); then
     echo "tauri build produced no installers" >&2
     exit 1
@@ -133,6 +141,7 @@ if (( bundle == 1 )); then
       *" $ext "*) ;;
       *)
         for stale in dist/*."$ext"; do
+          [[ "$ext" != pkg || $(basename "$stale") == Singport_*.pkg ]] || continue
           [[ -e $stale ]] || continue
           # Never remove the bare test-build programs.
           case $(basename "$stale") in

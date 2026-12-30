@@ -43,7 +43,16 @@ if [[ "$triple" == *-pc-windows-msvc ]]; then
   unzip -p "$wintun_zip" wintun/LICENSE.txt > "$stage/windows-tun/Wintun-LICENSE.txt"
   install -m 0755 target/release/singport-helper.exe "$stage/windows-tun/singport-helper.exe"
   install -m 0755 "$work/sing-box/data/cores/sing-box.exe" "$stage/windows-tun/sing-box.exe"
+  if [[ -n ${V2RAYR_WINDOWS_THUMBPRINT:-} ]]; then
+    pwsh -NoProfile -File scripts/sign-windows-components.ps1 -Stage "$stage"
+    # The embedded repair payload reuses the ordinary core for TUN.
+    cp "$stage/windows-tun/sing-box.exe" "$stage/singport-core-sing-box-$triple$ext"
+  fi
   helper_version=$(./target/release/singport-helper.exe --version | tr -d '\r')
+  [[ "$helper_version" == "singport-helper $(bash scripts/app-version.sh)" ]] || {
+    echo "Unexpected Windows helper version: $helper_version" >&2
+    exit 1
+  }
   (
     cd "$stage/windows-tun"
     printf '%s\n' "$helper_version"

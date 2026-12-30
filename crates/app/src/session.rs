@@ -557,6 +557,7 @@ impl App {
         {
             enabled_rules = tokio::task::spawn_blocking(move || {
                 crate::rules::expand_bundles(&mut enabled_rules)?;
+                singport_store::RuleRow::prioritize_app_targets(&mut enabled_rules);
                 Ok::<_, Problem>(enabled_rules)
             })
             .await

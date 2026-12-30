@@ -121,9 +121,14 @@ jobs:
           version=$(bash scripts/app-version.sh)
           mkdir -p target/release/bundle/helper
           helper=singport-helper
-          if [ "$RUNNER_OS" = Windows ]; then helper=singport-helper.exe; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            helper=singport-helper.exe
+            source_dir=apps/desktop/embedded-cores/windows-tun
+          else
+            source_dir=target/release
+          fi
           payload="target/release/bundle/helper/singport-helper-${{ matrix.id }}-${version}.tar.gz"
-          tar -czf "$payload" -C target/release "$helper"
+          tar -czf "$payload" -C "$source_dir" "$helper"
           ui/node_modules/.bin/tauri signer sign --app-version "$version" "$payload"
       - name: Verify macOS signing and notarization
         if: runner.os == 'macOS'
@@ -140,6 +145,10 @@ jobs:
             $signature = Get-AuthenticodeSignature $installer.FullName
             if ($signature.Status -ne "Valid") { throw "Invalid Authenticode signature: $($installer.Name)" }
           }
+      - name: Verify signed Windows installation and repair
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-windows-tun-package.ps1 -SignedBuild
       - uses: actions/upload-artifact@v4
         with:
           name: signed-${{ matrix.id }}

@@ -90,6 +90,54 @@ pub struct RuleRow {
     pub created_at: DateTime<Utc>,
 }
 
+// Priority only: never turn a path into a process-name matcher in the kernel.
+fn scopes_overlap(left: &[RuleApplication], right: &[RuleApplication]) -> bool {
+    fn covers(a: &RuleApplication, b: &RuleApplication) -> bool {
+        if let Some(name) = &a.name {
+            return b.name.as_ref() == Some(name)
+                || b.path
+                    .as_deref()
+                    .and_then(|path| path.rsplit(['/', '\\']).next())
+                    == Some(name.as_str());
+        }
+        let Some(path) = b.path.as_deref() else {
+            return false;
+        };
+        a.path.as_deref() == Some(path)
+            || a.bundle.as_deref().is_some_and(|root| {
+                path.strip_prefix(root)
+                    .is_some_and(|suffix| suffix.starts_with("/Contents/"))
+            })
+    }
+    left.iter()
+        .any(|a| right.iter().any(|b| covers(a, b) || covers(b, a)))
+}
+
+impl RuleRow {
+    fn wildcard(&self) -> bool {
+        self.kind == RuleKind::Domain && self.value == "*"
+    }
+
+    /// Also apply to pre-existing/imported rows and to helper paths discovered
+    /// only after bundle expansion. Equal target conflicts stay first-match.
+    pub fn prioritize_app_targets(rows: &mut [Self]) {
+        let Some(first) = rows.iter().position(Self::wildcard) else {
+            return;
+        };
+        for i in first + 1..rows.len() {
+            let row = &rows[i];
+            if row.applications.is_empty() || row.wildcard() || row.kind == RuleKind::Process {
+                continue;
+            }
+            if let Some(at) = rows[first..i].iter().position(|prior| {
+                prior.wildcard() && scopes_overlap(&prior.applications, &row.applications)
+            }) {
+                rows[first + at..=i].rotate_right(1);
+            }
+        }
+    }
+}
+
 fn row_to_rule(row: &Row<'_>) -> rusqlite::Result<RuleRow> {
     let id: String = row.get("id")?;
     let kind: String = row.get("kind")?;
@@ -129,6 +177,7 @@ impl Database {
         while let Some(row) = rows.next()? {
             items.push(row_to_rule(row)?);
         }
+        RuleRow::prioritize_app_targets(&mut items);
         Ok(items)
     }
 
@@ -219,6 +268,74 @@ impl Database {
         })
     }
 
+    /// Replace one row and insert its additional targets as one transaction.
+    /// Keep unrelated rows in their original relative order.
+    pub fn save_rule_targets(
+        &self,
+        id: Option<Uuid>,
+        kind: RuleKind,
+        values: &[String],
+        action: RuleAction,
+        applications: &[RuleApplication],
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn().unchecked_transaction()?;
+        let mut rows = self.list_rules()?;
+        let mut at = rows.len();
+        let mut enabled = true;
+        if let Some(id) = id {
+            let Some(index) = rows.iter().position(|r| r.id == id) else {
+                return Ok(false);
+            };
+            enabled = rows.remove(index).enabled;
+            at = index;
+        }
+        let Some(first) = values.first() else {
+            return Ok(false);
+        };
+        let overlaps = |r: &RuleRow| scopes_overlap(&r.applications, applications);
+        if kind == RuleKind::Domain && first == "*" {
+            if let Some(last) = rows
+                .iter()
+                .rposition(|r| overlaps(r) && !r.wildcard() && r.kind != RuleKind::Process)
+            {
+                at = at.max(last + 1);
+            }
+        } else if kind != RuleKind::Process {
+            if let Some(index) = rows.iter().position(|r| overlaps(r) && r.wildcard()) {
+                at = at.min(index);
+            }
+        }
+        // Assign positions once; a MAX(position) scan per pasted line would be quadratic.
+        let encoded = serde_json::to_string(applications)?;
+        for (index, row) in rows.iter().enumerate() {
+            let position = if index < at {
+                index
+            } else {
+                index + values.len()
+            };
+            if row.position as usize != position {
+                tx.execute(
+                    "UPDATE rules SET position = ?2 WHERE id = ?1",
+                    params![row.id.to_string(), position as i64],
+                )?;
+            }
+        }
+        for (index, value) in values.iter().enumerate() {
+            let position = (at + index) as i64;
+            if let (0, Some(id)) = (index, id) {
+                tx.execute("UPDATE rules SET kind = ?2, value = ?3, action = ?4, applications = ?5, position = ?6 WHERE id = ?1",
+                    params![id.to_string(), kind.as_str(), value, action.as_str(), encoded, position])?;
+            } else {
+                tx.execute("INSERT INTO rules (id, kind, value, action, enabled, position, created_at, applications)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![Uuid::new_v4().to_string(), kind.as_str(), value, action.as_str(),
+                        enabled, position, ts_to_str(Utc::now()), encoded])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn update_rule(
         &self,
         id: Uuid,
@@ -271,6 +388,93 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_app_matchers_prioritize_exceptions_without_conflating_paths() {
+        let db = Database::open_in_memory().unwrap();
+        let path = RuleApplication::from_path("/Applications/A.app/Contents/MacOS/App");
+        let other = RuleApplication::from_path("/Other/App");
+        let name = RuleApplication::from_name("App");
+        let mut bundle = path.clone();
+        bundle.bundle = Some("/Applications/A.app".into());
+        let child = RuleApplication::from_path("/Applications/A.app/Contents/Helpers/Child");
+        assert!(!scopes_overlap(&[path.clone()], &[other]));
+        assert!(scopes_overlap(&[bundle.clone()], &[child]));
+        assert!(!scopes_overlap(
+            &[bundle],
+            &[RuleApplication::from_path(
+                "/Applications/A.app2/Contents/MacOS/App"
+            )]
+        ));
+        let broad = db
+            .add_rule_for_applications(RuleKind::Domain, "*", RuleAction::Direct, &[name])
+            .unwrap();
+        let specific = db
+            .add_rule_for_applications(
+                RuleKind::Domain,
+                "a.test",
+                RuleAction::Proxy,
+                &[path.clone()],
+            )
+            .unwrap();
+        let original = db.enabled_rules().unwrap();
+        assert_eq!(original[0].id, specific.id);
+        assert_eq!(original[1].id, broad.id);
+        db.save_rule_targets(
+            None,
+            RuleKind::Domain,
+            &["b.test".into()],
+            RuleAction::Block,
+            &[path],
+        )
+        .unwrap();
+        let ordered = db.list_rules().unwrap();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|row| row.value.as_str())
+                .collect::<Vec<_>>(),
+            ["a.test", "b.test", "*"]
+        );
+        assert_eq!(
+            ordered.iter().map(|row| row.position).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn failed_batch_restores_edits_inserts_and_positions() {
+        let db = Database::open_in_memory().unwrap();
+        let first = db
+            .add_rule(RuleKind::Domain, "original.test", RuleAction::Direct)
+            .unwrap();
+        db.add_rule(RuleKind::Domain, "tail.test", RuleAction::Proxy)
+            .unwrap();
+        let before = db.list_rules().unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_last BEFORE INSERT ON rules
+            WHEN NEW.value = 'fail.test' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        for id in [None, Some(first.id)] {
+            assert!(
+                db.save_rule_targets(
+                    id,
+                    RuleKind::Domain,
+                    &[
+                        "changed.test".into(),
+                        "added.test".into(),
+                        "fail.test".into()
+                    ],
+                    RuleAction::Block,
+                    &[]
+                )
+                .is_err()
+            );
+            assert_eq!(db.list_rules().unwrap(), before);
+        }
+    }
 
     #[test]
     fn a_failed_migration_batch_rolls_back_all_rows_and_can_retry() {

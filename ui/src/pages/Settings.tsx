@@ -6,15 +6,15 @@ import { Icon, type IconName } from "../components/Icon";
 import { Field, SearchInput, Select, Toggle } from "../components/Controls";
 import { problemTextSafe, useLang, useStore, useT } from "../store";
 import type { Language, LogEntry, LogLevel, SettingsGroupId, SettingsView, Theme } from "../lib/types";
-import { defaultPacUrl, categories, categoryOf, invalidField, resolveDraft, type Category, type SettingsDraft } from "../lib/settings";
+import { defaultPacUrl, ruleAppsOverlap, categories, categoryOf, invalidField, resolveDraft, type Category, type SettingsDraft } from "../lib/settings";
 import { api, toProblem, type BackupPreview } from "../lib/api";
 import { NetworkDiagnostics } from "./NetworkDiagnostics";
 import { isPreview } from "../lib/api";
 import type { RuleApplication, RuleView } from "../lib/types";
 
 // The retired process rule stays visible in old rows but cannot be added.
-const RULE_KINDS = ["domain", "domain-suffix", "ip-cidr", "geo-ip", "geo-site"] as const;
-const RULE_ACTIONS = ["direct", "proxy", "block"] as const;
+const ADVANCED_KINDS = ["ip-cidr", "geo-ip", "geo-site"] as const;
+const RULE_ACTIONS = ["proxy", "direct", "block"] as const;
 
 // Same tables as the backend (singport-domain::FIXED_DIRECT_CIDRS / LAN_DIRECT_CIDRS).
 const FIXED_EXCEPTIONS = ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"];
@@ -192,9 +192,9 @@ function RulesEditor() {
                   </>
                 ) : null}
               </span>
-              <span className="mono rules-value">{rule.value}</span>
+              <span className="mono rules-value">{rule.kind === "domain" && rule.value === "*" ? t("settings.rules.any") : rule.value}</span>
               <span className="mono rules-value" aria-label={t("settings.rules.application")} title={rule.applications?.map((app) => app.bundle ?? app.path ?? app.name ?? "").join("\n")}>
-                {rule.applications?.length ? rule.applications.map((app) => (app.name !== undefined ? `name:${app.name}` : appLabel(app))).join(", ") : "*"}
+                {rule.applications?.length ? rule.applications.map((app) => (app.name !== undefined ? `name:${app.name}` : appLabel(app))).join(", ") : t("settings.rules.allApps")}
               </span>
               <span className="badge" data-tone={rule.action === "block" ? "danger" : rule.action === "direct" ? "ok" : "active"}>
                 {t(`settings.rules.action.${rule.action}`)}
@@ -219,38 +219,73 @@ function RulesEditor() {
   );
 }
 
+function parseDomains(input: string, suffix: boolean) {
+  const unique = new Set<string>();
+  let invalid = 0;
+  input.split(/\r?\n/).forEach((line, index) => {
+    const host = line.trim().toLowerCase();
+    if (!host) return;
+    const domain = suffix ? host.replace(/^\.+|\.+$/g, "") : host.replace(/\.+$/, "");
+    if (domain.length > 253 || domain.split(".").some(label => !/^[a-z0-9_-]{1,63}$/.test(label))) {
+      invalid ||= index + 1;
+    } else {
+      unique.add(domain);
+    }
+  });
+  return { values: [...unique], invalid };
+}
+
 function RuleModal({ rule, candidate, onClose }: { rule?: RuleView; candidate?: string; onClose: () => void }) {
   const t = useT();
-  const addRule = useStore((state) => state.addRule);
-  const updateRule = useStore((state) => state.updateRule);
+  const saveRule = useStore(state => state.saveRule);
   const [saving, setSaving] = useState(false);
-  const bypassLocal = useStore((state) => state.snapshot?.settings.inbound.bypassLocal ?? true);
-  const [kind, setKind] = useState(rule?.kind ?? (candidate ? "domain" : "domain-suffix"));
-  const [value, setValue] = useState(rule?.value ?? candidate ?? "");
-  const [action, setAction] = useState(rule?.action ?? (candidate ? "proxy" : "direct"));
-  const shadow = shadowedException(kind, value, action, bypassLocal);
+  const bypassLocal = useStore(state => state.snapshot?.settings.inbound.bypassLocal ?? true);
+  const legacy = rule?.kind === "process";
+  const [specific, setSpecific] = useState(legacy || Boolean(rule?.applications?.length));
+  const wildcard = rule?.kind === "domain" && rule.value === "*";
+  const advanced = rule && !["domain", "domain-suffix", "process"].includes(rule.kind);
+  const [target, setTarget] = useState(wildcard ? "any" : advanced ? "advanced" : "domains");
+  const [domainKind, setDomainKind] = useState(rule?.kind === "domain-suffix" ? "domain-suffix" : "domain");
+  const [advancedKind, setAdvancedKind] = useState(advanced ? ({ geoip: "geo-ip", geosite: "geo-site" }[rule.kind] ?? rule.kind) : "ip-cidr");
+  const [domains, setDomains] = useState(advanced || wildcard || rule?.kind === "process" ? "" : rule?.value ?? candidate ?? "");
+  const [advancedValue, setAdvancedValue] = useState(advanced ? rule.value : "");
+  const [action, setAction] = useState(rule?.action ?? "proxy");
+  const kind = target === "any" ? "domain" : target === "advanced" ? advancedKind : domainKind;
+  const { values, invalid } = target === "domains" ? parseDomains(domains, kind === "domain-suffix")
+    : { values: [target === "any" ? "*" : advancedValue.trim()], invalid: 0 };
+  const shadow = shadowedException(kind, values[0] ?? "", action, bypassLocal);
 
   const [candidates, setCandidates] = useState<RuleApplication[]>(rule?.applications ?? []);
   const [selected, setSelected] = useState<RuleApplication[]>(rule?.applications ?? []);
   const [picking, setPicking] = useState(false);
   const [pickerError, setPickerError] = useState("");
-  const [nameInput, setNameInput] = useState("");
+  const [nameInput, setNameInput] = useState(legacy ? applicationName(rule.value) : "");
   // A name still in the input must never silently widen the saved rule to all apps.
   const pending = nameInput.trim();
-  const applications = pending && !selected.some((item) => item.name === pending)
+  const applications = !specific ? [] : pending && !selected.some((item) => item.name === pending)
     ? [...selected, { name: pending }] : selected;
-  const invalidWildcard = value.trim() === "*" && (kind !== "domain" || !applications.length);
   const rules = useStore(state => state.rules);
-  const host = value.trim().toLowerCase();
-  const prior = rules.slice(0, rule ? rules.findIndex(r => r.id === rule.id) : rules.length).find(r => {
-    if (!r.enabled || r.inactiveReason || !["domain", "domain-suffix"].includes(kind)) return false;
-    const earlier = r.value.toLowerCase();
-    const sameTarget = (r.kind === "domain" && ((kind === "domain" && earlier === host) || earlier === "*"))
-      || (r.kind === "domain-suffix" && (host === earlier || host.endsWith("." + earlier)));
-    return sameTarget && (!r.applications?.length ||
-      r.applications.some(a => applications.some(b => appKey(a) === appKey(b))));
-  });
-  const cannotSave = saving || picking || !value.trim() || invalidWildcard || applications.length > 32;
+  const current = rule ? rules.findIndex(r => r.id === rule.id) : rules.length;
+  const matchesScope = (r: RuleView) => r.id !== rule?.id && r.enabled && !r.inactiveReason &&
+    (!specific || !r.applications?.length || r.applications.some(a => applications.some(b => ruleAppsOverlap(a, b))));
+  const applicable = rules.filter(matchesScope);
+  const conflict = applicable.find(r => r.action !== action && r.kind === kind && values.includes(r.value));
+  const prior = rules.find((r, index) => index < current && matchesScope(r) && (
+    (r.kind === kind && values.includes(r.value)) ||
+    (target === "domains" && r.kind === "domain-suffix" && values.some(v => v === r.value || v.endsWith("." + r.value)))));
+  const warning = conflict ?? prior;
+  const warningText = conflict
+    ? (rules.indexOf(conflict) < current ? "settings.rules.conflictEarlier" : "settings.rules.conflictLater")
+    : "health.conflict";
+  const missingApp = specific && !applications.length;
+  const invalidName = applications.some(({name}) => name && (
+    name === "." || name === ".." || /[\/\\\x00-\x1f\x7f]/.test(name) || new TextEncoder().encode(name).length > 255));
+  const cannotSave = invalidName || saving || picking || !values[0] || invalid > 0 || missingApp ||
+    (target === "any" && !specific) || applications.length > 32;
+  const label = (key: string) => t("settings.rules." + key);
+  const preview = target === "any" ? label("any") : target === "advanced"
+    ? ruleKindLabel(t, kind) + " · " + values[0]
+    : values.join(", ") + (kind === "domain-suffix" ? " (" + label("suffix") + ")" : "");
 
   const pick = async () => {
     setPicking(true);
@@ -282,7 +317,7 @@ function RuleModal({ rule, candidate, onClose }: { rule?: RuleView; candidate?: 
     if (cannotSave) return;
     setSaving(true);
     try {
-      const ok = rule ? await updateRule(rule.id, kind, value, action, applications) : await addRule(kind, value, action, applications);
+      const ok = await saveRule(rule?.id, kind, values, action, applications);
       if (ok) onClose();
     } finally {
       setSaving(false);
@@ -296,97 +331,117 @@ function RuleModal({ rule, candidate, onClose }: { rule?: RuleView; candidate?: 
     <Modal title={t(rule ? "settings.rules.edit" : "settings.rules.add")} onClose={close}
       footer={<>
         <button type="button" className="btn btn-outline" onClick={close} disabled={saving || picking}>{t("common.cancel")}</button>
-        <button type="submit" form="custom-rule-form" className="btn btn-primary" disabled={cannotSave}>{t("settings.rules.save")}</button>
+        <button type="submit" form="custom-rule-form" className="btn btn-primary" disabled={cannotSave}>{values.length > 1 ? t("settings.rules.batch", { count: values.length }) : label("save")}</button>
       </>}
     >
       <form id="custom-rule-form" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-      <div className="rules-add">
-        <Select
-          label={t("settings.rules.kind")}
-          value={kind}
-          onChange={setKind}
-          options={RULE_KINDS.map((item) => ({
-            value: item,
-            label: ruleKindLabel(t, item),
-          }))}
-        />
-        <input
-          className="control control-mono"
-          aria-label={t("settings.rules.value")}
-          placeholder={kind === "ip-cidr" ? "10.0.0.0/8" : "example.com"}
-          value={value}
-          onChange={(event) => setValue(event.target.value)}
-        />
-        <Select
-          label={t("settings.rules.action")}
-          value={action}
-          onChange={setAction}
-          options={RULE_ACTIONS.map((item) => ({ value: item, label: t(`settings.rules.action.${item}`) }))}
-        />
-      </div>
-      {prior && <p className="field-hint" role="status">{t("health.conflict")} {prior.value} → {prior.action}</p>}
-      {candidate && <p className="field-hint">{t("health.candidateHint")}</p>}
-      {applications.length > 32 && <p className="field-hint" role="alert">{t("health.tooMany")}</p>}
-      {shadow ? <p className="field-hint" role="status">{t("settings.rules.shadowHint")}</p> : null}
-      <div className="rule-app-picker">
-        <span className="field-label">{t("settings.rules.application")}</span>
-        <span className="mono">{applications.length || t("settings.rules.allApps")}</span>
-        <button type="button" className="btn btn-outline btn-sm" disabled={picking || api.kind === "mock"} onClick={() => void pick()}>
-          {t("settings.rules.pickApplication")}
-        </button>
-        <input
-          className="control control-mono"
-          style={{ maxWidth: 220 }}
-          aria-label={t("settings.rules.namePlaceholder")}
-          placeholder={t("settings.rules.namePlaceholder")}
-          value={nameInput}
-          onChange={(event) => setNameInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              addProcessName();
-            }
-          }}
-        />
-        <button type="button" className="btn btn-outline btn-sm" disabled={!nameInput.trim()} onClick={addProcessName}>
-          {t("settings.rules.addName")}
-        </button>
-        {applications.length > 0 && (kind !== "domain" || value !== "*") ? (
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => {
-            setKind("domain");
-            setValue("*");
-          }}>{t("settings.rules.anyTarget")}</button>
-        ) : null}
-        {selected.some(a => a.bundle) && <p className="field-hint">{t("settings.rules.bundleHint")}</p>}
-        {candidates.length > 0 ? (
-          <div className="rule-app-candidates">
-            {candidates.map((app) => (
-              <label key={appKey(app)} title={app.name !== undefined ? app.name : displayPath(app.bundle ?? app.path ?? "")}>
-                <input
-                  type="checkbox"
-                  checked={selected.some((item) => appKey(item) === appKey(app))}
-                  onChange={(event) => {
-                    const checked = event.target.checked;
-                    setSelected((current) => checked ? [...current.filter(item =>
-                      !(app.bundle && item.path?.startsWith(app.bundle + "/"))
-                      && !(item.bundle && app.path?.startsWith(item.bundle + "/"))), app]
-                      : current.filter((item) => appKey(item) !== appKey(app)));
-                  }}
-                />
-                <span>
-                  <span className="badge" data-tone={app.name !== undefined ? "active" : "ok"} style={{ marginRight: 6 }}>
-                    {t(app.bundle ? "settings.rules.bundle" : app.name !== undefined ? "settings.rules.matchName" : "settings.rules.matchPath")}
-                  </span>
-                  {appLabel(app)}
-                  <small className="mono">{app.name !== undefined ? app.name : displayPath(app.bundle ?? app.path ?? "")}</small>
-                </span>
-              </label>
+        <fieldset disabled={saving || picking}>
+          <legend>{label("scope")}</legend>
+          <div className="segmented">
+            <button type="button" aria-pressed={!specific} onClick={() => {
+              setSpecific(false);
+              if (target === "any") setTarget("domains");
+            }}>{label("allApps")}</button>
+            <button type="button" aria-pressed={specific} onClick={() => setSpecific(true)}>{label("specific")}</button>
+          </div>
+          {specific && <div className="rule-app-picker">
+            <button type="button" className="btn btn-outline btn-sm" disabled={picking || api.kind === "mock"} onClick={() => void pick()}>
+              {t("settings.rules.pickApplication")}
+            </button>
+            <input
+              className="control control-mono"
+              style={{ maxWidth: 220 }}
+              aria-label={t("settings.rules.namePlaceholder")}
+              placeholder={t("settings.rules.namePlaceholder")}
+              value={nameInput}
+              onChange={(event) => setNameInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  addProcessName();
+                }
+              }}
+            />
+            <button type="button" className="btn btn-outline btn-sm" disabled={!nameInput.trim()} onClick={addProcessName}>
+              {t("settings.rules.addName")}
+            </button>
+            {selected.some(a => a.bundle) && <p className="field-hint">{t("settings.rules.bundleHint")}</p>}
+            {candidates.length > 0 ? (
+              <div className="rule-app-candidates">
+                {candidates.map((app) => (
+                  <label key={appKey(app)} title={app.name !== undefined ? app.name : displayPath(app.bundle ?? app.path ?? "")}>
+                    <input
+                      type="checkbox"
+                      checked={selected.some((item) => appKey(item) === appKey(app))}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setSelected((current) => checked ? [...current.filter(item =>
+                          !(app.bundle && item.path?.startsWith(app.bundle + "/"))
+                          && !(item.bundle && app.path?.startsWith(item.bundle + "/"))), app]
+                          : current.filter((item) => appKey(item) !== appKey(app)));
+                      }}
+                    />
+                    <span>
+                      <span className="badge" data-tone={app.name !== undefined ? "active" : "ok"} style={{ marginRight: 6 }}>
+                        {t(app.bundle ? "settings.rules.bundle" : app.name !== undefined ? "settings.rules.matchName" : "settings.rules.matchPath")}
+                      </span>
+                      {appLabel(app)}
+                      {app.name === undefined && <small className="mono">{displayPath(app.bundle ?? app.path ?? "")}</small>}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : null}
+            {pickerError ? <p className="field-hint" role="alert">{pickerError}</p> : null}
+            <p className="field-hint">{label(missingApp ? "needApp" : "applicationPending")}</p>
+            {invalidName && <p className="rule-warning" role="alert">{label("invalidName")}</p>}
+            {applications.length > 32 && <p className="field-hint" role="alert">{t("health.tooMany")}</p>}
+          </div>}
+        </fieldset>
+        <fieldset disabled={saving || picking}>
+          <legend>{label("target")}</legend>
+          <div className="segmented">
+            {["domains", "any", "advanced"].map(item => (
+              <button key={item} type="button" aria-pressed={target === item} disabled={item === "any" && !specific}
+                title={item === "any" && !specific ? label("onlyApp") : undefined}
+                onClick={() => setTarget(item)}>{label(item)}</button>
             ))}
           </div>
-        ) : null}
-        {pickerError ? <p className="field-hint" role="alert">{pickerError}</p> : null}
-      </div>
-      <p className="field-hint" role="status">{t(invalidWildcard ? "settings.rules.invalidWildcard" : "settings.rules.applicationPending")}</p>
+          {!specific && <p className="field-hint">{label("onlyApp")}</p>}
+          {target === "domains" && <>
+            <Select label={label("kind")} value={domainKind} onChange={setDomainKind}
+              options={[{ value: "domain", label: label("exact") }, { value: "domain-suffix", label: label("suffix") }]} />
+            <textarea className="control control-mono" aria-label={label("value")} rows={2}
+              placeholder="example.com" value={domains} onChange={e => setDomains(e.target.value)} />
+            <p className="field-hint">{label("many")} {rule && values.length > 1 && label("editMany")}</p>
+            {invalid > 0 && <p className="rule-warning" role="alert">{t("settings.rules.invalid", {line: invalid})}</p>}
+          </>}
+          {target === "any" && <p className="field-hint">{label("allHint")}</p>}
+          {target === "advanced" && <>
+            <Select label={label("kind")} value={advancedKind} onChange={setAdvancedKind}
+              options={ADVANCED_KINDS.map(item => ({value: item, label: ruleKindLabel(t, item)}))} />
+            <input className="control control-mono" aria-label={label("value")}
+              placeholder={kind === "ip-cidr" ? "10.0.0.0/8" : "cn"} value={advancedValue}
+              onChange={e => setAdvancedValue(e.target.value)} />
+          </>}
+          {specific && <p className="field-hint">{label("priority")}</p>}
+          {legacy && <p className="rule-warning">{label("processDeprecatedHint")}</p>}
+          {candidate && <p className="field-hint">{t("health.candidateHint")}</p>}
+        </fieldset>
+        <fieldset disabled={saving || picking}>
+          <legend>{label("via")}</legend>
+          <div className="segmented">
+            {RULE_ACTIONS.map(item => <button key={item} type="button" aria-pressed={action === item}
+              onClick={() => setAction(item)}>{label("action." + item)}</button>)}
+          </div>
+          {values[0] && !missingApp && !invalid && <output>{t("settings.rules.preview", {
+            apps: specific ? applications.map(appLabel).join(", ") : label("allApps"),
+            targets: preview, action: label("action." + action),
+          })}</output>}
+          {warning && <p className="rule-warning" role="status">{t(warningText)} · {warning.value === "*" ? label("any") : warning.value} → {label("action." + warning.action)}</p>}
+          {shadow && <p className="rule-warning" role="status">{label("shadowHint")}</p>}
+          {rule && !rule.enabled && <p className="field-hint">{label("disabled")}</p>}
+        </fieldset>
       </form>
     </Modal>
   );

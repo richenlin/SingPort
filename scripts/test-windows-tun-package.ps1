@@ -1,11 +1,21 @@
 # Optional second build of the same version (with a different MSI ProductCode).
 param(
     [string] $RebuiltMsi,
-    [switch] $VerifyOnly
+    [switch] $VerifyOnly,
+    [switch] $SignedBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $dist = Join-Path $PSScriptRoot '..\dist'
+if ($SignedBuild) {
+    $release = Join-Path $PSScriptRoot '..\target\release'
+    $stage = Join-Path $PSScriptRoot '..\apps\desktop\embedded-cores'
+    $dist = Join-Path $env:RUNNER_TEMP 'signed-install-test'
+    New-Item -ItemType Directory -Path $dist -ErrorAction Stop | Out-Null
+    Copy-Item "$release\bundle\msi\*.msi","$release\bundle\nsis\*-setup.exe","$release\singport-desktop.exe","$stage\libcronet.dll" $dist
+    Copy-Item "$stage\windows-tun" $dist -Recurse
+    Copy-Item "$stage\singport-core-sing-box-x86_64-pc-windows-msvc.exe" "$dist\singport-core-sing-box.exe"
+}
 $msi = @(Get-ChildItem -LiteralPath $dist -Filter '*.msi')
 # dist also contains the desktop, CLI and core executables.
 $nsis = @(Get-ChildItem -LiteralPath $dist -File -Filter '*-setup.exe')
@@ -25,9 +35,20 @@ function Invoke-Installer([string] $File, [string] $Arguments) {
 }
 
 function Assert-Bundle {
-    $cronet = Get-FileHash -LiteralPath (Join-Path $root 'libcronet.dll')
-    if ($cronet.Hash -ne (Get-FileHash -LiteralPath (Join-Path $dist 'libcronet.dll')).Hash) {
-        throw 'Installed Cronet does not match the staged sing-box dependency'
+    # Tauri patches and signs the main executable separately for MSI and NSIS.
+    $app = Get-Item -LiteralPath (Join-Path $root 'singport-desktop.exe')
+    $expectedApp = Get-Item -LiteralPath (Join-Path $dist 'singport-desktop.exe')
+    if (!$app.VersionInfo.ProductVersion -or $app.VersionInfo.ProductVersion -ne $expectedApp.VersionInfo.ProductVersion) {
+        throw 'Installed application version does not match the build'
+    }
+    if ($SignedBuild -and (Get-AuthenticodeSignature $app.FullName).Status -ne 'Valid') {
+        throw 'Installed application signature is invalid'
+    }
+    foreach ($name in 'singport-core-sing-box.exe','libcronet.dll') {
+        $actual = Get-FileHash -LiteralPath (Join-Path $root $name)
+        if ($actual.Hash -ne (Get-FileHash -LiteralPath (Join-Path $dist $name)).Hash) {
+            throw "Installed file differs from the build: $name"
+        }
     }
     # A stale helper paired with its own stale manifest passes self-validation.
     # Compare with the actual staged payload before running the installed copy.
@@ -42,6 +63,8 @@ function Assert-Bundle {
     if ($LASTEXITCODE -ne 0) {
         throw 'Installed TUN bundle did not pass path, ACL and hash validation'
     }
+    & (Join-Path $root 'windows-tun\sing-box.exe') version | Out-Null
+    if ($LASTEXITCODE) { throw 'Dedicated TUN core could not start' }
 }
 
 function Test-RunningCoreUpgrade {
@@ -104,9 +127,21 @@ if ($VerifyOnly) {
     return
 }
 
+function Remove-TestComponents {
+    Remove-Item -LiteralPath $helper,(Join-Path $root 'windows-tun\sing-box.exe'),$dll
+}
+
 $package = '"' + $msi[0].FullName + '"'
 $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-Invoke-Installer $msiexec "/i $package /qn /norestart"
+if (Test-Path -LiteralPath $root) {
+    throw 'Installation tests require a clean Windows runner. Use -VerifyOnly for an existing installation.'
+}
+# An unsupported destination must fail before installing any components.
+$invalid = Join-Path $env:TEMP 'Singport-invalid-install-test'
+$probe = Start-Process $msiexec -ArgumentList "/i $package /qn /norestart INSTALLDIR=`"$invalid`"" -PassThru -Wait
+if ($probe.ExitCode -ne 1603 -or (Test-Path $invalid)) { throw 'MSI directory guard failed' }
+# The app and sidecar must also be present without the optional PATH feature.
+Invoke-Installer $msiexec "/i $package /qn /norestart ADDLOCAL=MainProgram,External"
 Assert-Bundle
 $originalRegistration = Assert-SingleInstallation
 # Repeat the same package, then optionally a fresh build of the same version.
@@ -132,10 +167,14 @@ try {
     Invoke-Installer $msiexec "/fa $package /qn /norestart"
 }
 Assert-Bundle
+Remove-TestComponents
+Invoke-Installer $msiexec "/fa $package /qn /norestart"
+Assert-Bundle
 Invoke-Installer $msiexec "/x $package /qn /norestart"
 Invoke-Installer $nsis[0].FullName '/S'
 Assert-Bundle
 $nsisRegistration = Assert-SingleInstallation
+Remove-TestComponents
 Test-RunningCoreUpgrade
 Assert-Bundle
 if ((Assert-SingleInstallation) -ne $nsisRegistration) {

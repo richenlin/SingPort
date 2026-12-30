@@ -95,8 +95,7 @@ interface State {
 
   saveSettings: (patches: SettingsPatch[]) => Promise<boolean>;
   loadRules: () => Promise<void>;
-  addRule: (kind: string, value: string, action: string, applications: RuleApplication[]) => Promise<boolean>;
-  updateRule: (id: string, kind: string, value: string, action: string, applications: RuleApplication[]) => Promise<boolean>;
+  saveRule: (id: string | undefined, kind: string, values: string[], action: string, applications: RuleApplication[]) => Promise<boolean>;
   toggleRule: (id: string, enabled: boolean) => Promise<void>;
   removeRule: (id: string) => Promise<void>;
   deployingTun: boolean;
@@ -530,20 +529,9 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  addRule: async (kind, value, action, applications) => {
+  saveRule: async (id, kind, values, action, applications) => {
     try {
-      set({ rules: await api.addRule(kind, value, action, applications) });
-      return true;
-    } catch (error) {
-      const problem = toProblem(error) as Problem;
-      get().toast("danger", translate(get().lang, "settings.rules.add"), problemTextSafe(get().lang, problem));
-      return false;
-    }
-  },
-
-  updateRule: async (id, kind, value, action, applications) => {
-    try {
-      set({ rules: await api.updateRule(id, kind, value, action, applications) });
+      set({ rules: await api.saveRule(id, kind, values, action, applications) });
       return true;
     } catch (error) {
       get().toast("danger", translate(get().lang, "common.saveFailed"), problemTextSafe(get().lang, toProblem(error)));

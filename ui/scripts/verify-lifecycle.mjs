@@ -158,6 +158,14 @@ const React = require("react");
 const { renderToStaticMarkup } = require("react-dom/server");
 const forwarding = load("../src/lib/forwarding.ts", {});
 const settingsModule = load("../src/lib/settings.ts", { "./forwarding": forwarding });
+const overlaps = settingsModule.ruleAppsOverlap;
+const bundle = { bundle: "/Apps/A.app", path: "/Apps/A.app/Contents/MacOS/Main" };
+assert.ok(overlaps(bundle, { path: "/Apps/A.app/Contents/Helpers/Child" }));
+assert.ok(!overlaps(bundle, { path: "/Apps/A.app2/Contents/Helpers/Child" }));
+assert.ok(overlaps({ name: "Main" }, bundle));
+assert.ok(overlaps({ path: "C:\\Apps\\Main.exe" }, { name: "Main.exe" }));
+assert.ok(!overlaps({ path: "/a/Main" }, { path: "/b/Main" }));
+console.log("PASS: overlapping application conditions and distinct paths");
 const { defaultPacUrl, categoryOf, resolveDraft, invalidField, latencyPatch } = settingsModule;
 assert.equal(categoryOf("routing"), "rules");
 assert.equal(categoryOf("diagnostics"), "core");
@@ -417,6 +425,10 @@ function renderRouting(mode, policy, options = {}) {
     ...options,
   };
   return renderToStaticMarkup(React.createElement(ConnectionPage));
+}
+for (const phase of ["connected", "disconnected", "connecting", "disconnecting", "failed"]) {
+  const html = renderRouting("system-proxy", "rule", { connection: { phase, mode: "system-proxy", policy: "rule" } });
+  assert.ok(html.includes(`class="connection-indicator" data-phase="${phase}" role="img" aria-label="connection.`));
 }
 for (const state of ["degraded", "unavailable", "stale", "disabled", "recovering", "offline"]) {
   const html = renderRouting("manual", "global", { connection: {

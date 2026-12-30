@@ -44,7 +44,7 @@ notes="$work/notes.md"
 cat > "$notes" <<NOTES
 Installers built from commit $commit.
 
-- macOS ARM64 DMG
+- macOS ARM64 PKG (includes TUN helper installation)
 - Windows x64 MSI and NSIS setup
 - Linux x64 DEB, RPM and AppImage
 

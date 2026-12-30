@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] && [ "${3:-}" = / ] || exit 1
+dir=$(cd "$(dirname "$0")" && pwd -P)
+uid=$(cat "$dir/console-uid")
+[ "$uid" = "$(stat -f %u /dev/console)" ] && [ "$uid" -ge 501 ] || exit 1
+# Never replace the helper if Installer skipped the app (e.g. a newer build).
+desktop=/Applications/Singport.app/Contents/MacOS/singport-desktop
+[ -f "$desktop" ] && [ ! -L "$desktop" ] || exit 1
+[ "$(shasum -a 256 "$desktop" | cut -d ' ' -f1)" = '@DESKTOP_SHA@' ] || exit 1
+# Only the package script archive supplies privileged executables. Do not run
+# or copy any code from the writable application bundle with root privileges.
+if [ ! -e /private/etc/sudoers.d ]; then
+    mkdir -m 0755 /private/etc/sudoers.d
+fi
+/bin/sh "$dir/install-tun.sh" "$dir" '@HELPER_SHA@' '@CORE_SHA@' "$uid"
+dest=/Library/PrivilegedHelperTools/singport
+[ "$(shasum -a 256 "$dest/singport-helper" | cut -d ' ' -f1)" = '@HELPER_SHA@' ]
+[ "$(shasum -a 256 "$dest/sing-box" | cut -d ' ' -f1)" = '@CORE_SHA@' ]
+# Ask about the exact grant without starting a TUN or changing routes.
+user=$(id -un "$uid")
+[ "$(id -u "$user")" = "$uid" ] || exit 1
+sudo -n -l -U "$user" -- "$dest/singport-helper" tun-stdio >/dev/null

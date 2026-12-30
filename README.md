@@ -53,9 +53,9 @@ A desktop and command-line proxy client. The workspace version is **0.1.2**. Sig
 | 系统代理 | 活动网络服务 | GNOME（GSettings）。KDE 和其他桌面使用本地端口 | 默认 LAN（WinINet），不含拨号、VPN 专用连接和 WinHTTP |
 | 登录时启动 | LaunchAgent | XDG 桌面入口 | 当前用户 Run 键 |
 | TUN | 本机 ARM64 已复验转发、DNS 和恢复 | 隔离环境已复验转发和清理 | 助手已实现，尚未在 Windows 上做 UAC 和 Wintun 实机验收 |
-| 安装包 | `.app`、`.dmg` | `.deb`、`.rpm`、AppImage | MSI、NSIS |
+| 安装包 | `.pkg` | `.deb`、`.rpm`、AppImage | MSI、NSIS |
 
-三端桌面程序默认内置 TUN 助手和专用 sing-box。Windows 安装包随应用部署，macOS、Linux 和 Windows 便携版首次使用时在「设置 → 内核」授权安装。应用本身不提权。部署步骤见 [Linux](docs/tun-linux.md) 和 [macOS / Windows](docs/tun-desktop.md)。各平台已经验证和尚未验收的范围见 [开发验收记录](docs/delivery-status.md)。
+三端桌面程序默认内置 TUN 助手和专用 sing-box。macOS PKG 和 Windows 安装包随应用部署。Windows x64 运行 MSI 或 NSIS 时一次授权即可安装应用、普通内核、助手、专用内核和 Wintun。连接 TUN 时系统仍会请求 UAC 授权。macOS 安装前请退出 Singport，用当前登录的桌面账号打开 PKG，在系统安装器中授权一次。Linux 和 Windows 便携版首次使用时在「设置 → 内核」授权安装。应用本身不提权。部署步骤见 [Linux](docs/tun-linux.md) 和 [macOS / Windows](docs/tun-desktop.md)。各平台已经验证和尚未验收的范围见 [开发验收记录](docs/delivery-status.md)。
 
 ## 从源码构建
 

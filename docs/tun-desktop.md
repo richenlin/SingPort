@@ -16,7 +16,11 @@ Windows 与 Linux 的普通发行构建仍只开放 TUN 全局模式。内部跨
 
 桌面构建脚本为当前目标编译助手。桌面可执行文件内包含压缩的修复源和 SHA-256 摘要，独立于外部安装目录。打开「设置 → 内核」自动探测，亦可点击「重新探测」。系统代理或手动端口连接时，可直接点击 TUN 助手的「安装 / 修复」，当前连接保持不变。正在使用 TUN 时请先断开 TUN。连接切换过程中暂时禁用按钮。更换普通 sing-box 仍需先断开连接。普通内核恢复至用户数据目录的 `cores/recovery/<摘要>`，不会覆盖已签名应用。Windows 一并恢复 libcronet.dll。TUN 使用独立的管理员安装目录，Windows 使用系统 UAC 部署助手、专用内核、Wintun 和清单。
 
-macOS 通过系统管理员对话框安装。安装器校验固定目录和暂存文件摘要，使用 visudo 检查授权规则，仅允许当前 UID 无交互调用固定助手的 tun-stdio 命令。规则文件为 `/etc/sudoers.d/singport-tun-<UID>`。移除授权时由管理员删除对应的规则文件。取消授权后可重新尝试。安装后的文件与授权检查不包含真实流量验收。
+macOS 首次安装、覆盖升级和同版本重装修复都使用 PKG。原先从 DMG 拖入的同标识应用无需卸载。安装器整体替换应用包，清除包内过期文件，不写用户数据目录。若系统跳过应用替换，安装脚本会检查主程序摘要，防止旧助手覆盖新版。先退出 Singport，再以实际使用的桌面用户打开安装包。系统安装器请求管理员授权，将应用固定安装至 `/Applications/Singport.app`，并从包内独立资源安装与桌面内嵌摘要一致的助手和专用内核。授权对象是安装时的控制台用户，即使批准安装的管理员是其他账户也不改变授权对象。仅支持当前启动卷和已有登录会话。安装不会主动启动 TUN、切换节点或修改会话数据。其他本机账号仍需在「设置 → 内核」单独授权。直接复制应用或仅更新应用文件不会执行 PKG 脚本。
+
+默认使用 `bash scripts/package-desktop.sh` 构建。已有同版本 Tauri 应用和对应的 `embedded-cores` 时，可单独运行 `bash scripts/package-macos-pkg.sh`。组件不匹配会中止打包。仅在可丢弃的 macOS 测试机上运行 `bash scripts/test-macos-tun-package.sh /path/to/Singport.pkg`，该命令会实际安装和重装应用。
+
+macOS 手动修复通过系统管理员对话框安装。安装器校验固定目录和暂存文件摘要，使用 visudo 检查授权规则，仅允许当前 UID 无交互调用固定助手的 tun-stdio 命令。规则文件为 `/etc/sudoers.d/singport-tun-<UID>`。移除授权时由管理员删除对应的规则文件。取消授权后可重新尝试。安装后的文件与授权检查不包含真实流量验收。
 
 ## macOS 手动部署
 
@@ -43,7 +47,7 @@ TUN 就绪后，helper 使用 macOS Dynamic Store 的临时解析器接管系统
 
 ## Windows x64
 
-用可信的 MSI 或 NSIS 安装包按机器安装到默认的 `C:\Program Files\Singport`。安装包在 `windows-tun` 子目录内放置独立 helper、专用 sing-box、官方 Wintun 0.14.1 DLL、许可与版本及 SHA-256 清单。启动前校验路径、所有者、ACL、版本和文件摘要。旧版 `C:\Program Files\Singport-TUN` 目录可由管理员在确认旧会话已停止后清理。
+安装阶段只需一次管理员授权，无需再去设置里部署助手。用可信的 MSI 或 NSIS 安装包按机器安装到固定目录 `C:\Program Files\Singport`。安装包在 `windows-tun` 子目录内放置独立 helper、专用 sing-box、官方 Wintun 0.14.1 DLL、许可与版本及 SHA-256 清单。启动前校验路径、所有者、ACL、版本和文件摘要。旧版 `C:\Program Files\Singport-TUN` 目录可由管理员在确认旧会话已停止后清理。
 
 连接仍需要当前账号完成 UAC。只有安装目录里的 helper 会被提升。应用和 helper 检查对方的命名管道 PID，并使用异步管道同时处理回复与租约断开。Windows CLI 也复用安装目录中的组件。
 
@@ -118,4 +122,4 @@ Windows 配置固定 MSI UpgradeCode 为既有默认值 `6aea8c01-633d-535f-9a13
 
 已有安装时，可在项目根目录运行 `./scripts/test-windows-tun-package.ps1 -VerifyOnly`。脚本只读检查产品注册、安装目录权限和助手自检，并将五个 TUN 文件逐一与 `dist/windows-tun` 比对，避免旧助手搭配旧清单通过自检。
 
-完整脚本会安装、损坏并修复测试 DLL，最后卸载产品。请在隔离的 Windows 测试环境中运行。默认检查 MSI 和 NSIS 重复安装后注册唯一且不变。可用 `-RebuiltMsi <同版本第二次构建的MSI路径>` 验证相同 TUN 组件、不同 ProductCode 的同版本 MSI 升级，升级后原注册必须被替换。
+普通和签名构建均执行安装回归。签名构建先校验或签署组件，再生成清单和内置修复源，避免打包时补签改变文件摘要。完整脚本检查 MSI 拒绝非默认路径、取消可选功能后仍包含应用和普通内核，逐项比对安装文件摘要并启动专用内核查询版本。脚本还会损坏测试 DLL、删除助手、专用内核和 DLL，分别验证 MSI 修复和 NSIS 覆盖安装，最后卸载产品。静默测试无法统计交互式 UAC 弹窗次数。请在隔离的 Windows 测试环境中运行。默认检查 MSI 和 NSIS 重复安装后注册唯一且不变。可用 `-RebuiltMsi <同版本第二次构建的MSI路径>` 验证相同 TUN 组件、不同 ProductCode 的同版本 MSI 升级，升级后原注册必须被替换。

@@ -1,0 +1,66 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>新增规则 · 交互原型</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e9ede4;color:#182a23;font:14px/1.6 -apple-system,"PingFang SC",sans-serif}main{width:min(540px,94%);margin:4vh auto}form{background:#fdfef8;border:1px solid #c6cabc;border-radius:18px;box-shadow:0 14px 45px #182a2312;overflow:hidden}header,footer,section{padding:18px 26px}header,footer,.row,nav{display:flex;align-items:center;gap:10px}header,section{border-bottom:1px solid #dbddd2}header{justify-content:space-between}h1{font-size:21px;margin:0}small,nav,p{font-size:13px;color:#52675d}nav{margin:0 0 12px;flex-wrap:wrap}button,input,select,textarea{font:inherit;color:inherit;background:white;border:1px solid #c6cabc;border-radius:8px;padding:8px 12px;min-width:0}button,select{cursor:pointer}button:hover{border-color:#164e42}nav button{background:transparent;padding:4px 9px}strong{display:block;margin-bottom:9px}.seg{display:flex;background:#e9ede4;padding:3px;border-radius:10px}.seg button{flex:1;border:1px solid transparent;background:transparent;padding:6px}.seg [aria-pressed=true]{background:#fff;border-color:#c6cabc;box-shadow:0 1px 3px #182a2314;color:#164e42;font-weight:600}button:disabled{color:#87948b;cursor:default}input,select,textarea{width:100%;display:block}textarea{resize:vertical;font:14px/1.65 ui-monospace,monospace}p{margin:8px 0 0}.row,textarea,select{margin-top:10px}.row select{width:40%;margin:0}output{display:block;background:#e4f0e7;color:#164e42;padding:13px 16px;margin-top:18px;border-radius:9px;overflow-wrap:anywhere}footer{justify-content:flex-end}#save{background:#164e42;color:white;padding-inline:22px}#error{color:#a03f21}#saved{white-space:pre-line;overflow-wrap:anywhere;margin:14px 0}[hidden]{display:none}@media(max-width:480px){header,section,footer{padding:15px}nav{gap:5px}nav button{font-size:12px}}
+</style>
+<main>
+<nav>试填示例<button>按域名</button><button>应用 + 域名</button><button>整个应用</button></nav>
+<form>
+<header><h1>新增规则</h1><small>规则分流 · 交互原型</small></header>
+<section><strong>适用应用</strong>
+<div class="seg"><button>所有应用</button><button>指定应用</button></div>
+<div id="apps" hidden><div class="row"><select aria-label="匹配应用方式" id="method"><option>应用包</option><option>进程名</option><option>完整路径</option></select><input id="app" aria-label="应用"></div><p id="tip"></p></div>
+</section>
+<section><strong>访问目标</strong>
+<div class="seg"><button>指定域名</button><button id="any">所有目标</button></div>
+<div id="domains"><select aria-label="域名匹配方式" id="kind"><option>精确匹配</option><option>包含子域名</option></select>
+<textarea aria-label="域名" rows="2" id="list" placeholder="example.com&#10;api.example.org"></textarea></div>
+<p id="hint"></p></section>
+<section><strong>连接方式</strong><div class="seg"><button>代理</button><button>直连</button></div>
+<output aria-live="polite"></output><p id="error" role="alert"></p></section>
+<footer><button id="reset">重置</button><button id="save" type="submit">保存规则</button></footer>
+</form><div id="saved" role="status"></div><small>仅模拟保存，刷新后清空。不会修改当前代理配置。</small>
+</main>
+<script>
+const $=s=>document.querySelector(s), fields=['method','app','kind','list'].map(x=>$('#'+x)),[method,app,kind,list]=fields
+const groups=[...document.querySelectorAll('.seg')], state=[0,0,0]
+let names,summary
+function render(){
+ const [specific,all,direct]=state
+ $('#apps').hidden=!specific
+ $('#any').disabled=!specific
+ $('#domains').hidden=!!all
+ groups.forEach((g,i)=>[...g.children].forEach((b,j)=>b.setAttribute('aria-pressed',state[i]===j)))
+ app.placeholder=['/Applications/Cursor.app','Cursor','/usr/bin/curl'][method.selectedIndex]
+ $('#tip').textContent=['输入应用包路径，包含包内可识别的助手进程。','将匹配所有同名进程。','只匹配该路径下的可执行文件。'][method.selectedIndex]
+ names=all?[]:[...new Set(list.value.toLowerCase().split(/[\s,，]+/).filter(Boolean))]
+ $('#hint').textContent=all?'包括直接访问 IP 的连接。':'每行一个，匹配其中任意一个即可。'+(!specific?'选择指定应用后可选所有目标。':'')
+ const who=specific?(app.value.trim()||'所选应用'):'所有应用'
+ const target=all?'所有目标（含 IP）':(names.join('、')||'指定域名')+(kind.selectedIndex?' 及其子域名':'')
+ summary=who+' 访问 '+target+' 时'+(direct?'直连':'通过代理连接')+'。'
+ $('output').textContent=summary
+ $('#save').textContent=names.length>1?'保存 '+names.length+' 条规则':'保存规则'
+ $('#error').textContent=''
+}
+document.querySelectorAll('button:not(#save)').forEach(b=>b.type='button')
+groups.forEach((g,i)=>[...g.children].forEach((b,j)=>b.onclick=()=>{state[i]=j;if(!state[0])state[1]=0;render()}))
+function fill(i){
+ state.splice(0,3,+(i===1||i===2),+(i===2),+(i===2))
+ method.selectedIndex=kind.selectedIndex=0
+ app.value=state[0]?'/Applications/Cursor.app':''
+ list.value=['github.com','api.github.com\nraw.githubusercontent.com','',''][i]
+ render()
+}
+;[...$('nav').children].forEach((b,i)=>b.onclick=()=>fill(i))
+$('#reset').onclick=()=>fill(3)
+method.onchange=()=>{app.value='';render()}
+$('form').oninput=render
+$('form').onsubmit=e=>{
+ e.preventDefault()
+ const a=app.value.trim(),m=method.selectedIndex
+ const invalid=names.find(n=>n.length>253||/^\d+(\.\d+){3}$/.test(n)||n.split('.').some(x=>!/^[a-z0-9_-]{1,63}$/.test(x)))
+ const msg=state[0]&&(!a|| (m===0&&!/^\/.+\.app$/i.test(a))||(m===1&&/[\\/]/.test(a))||(m===2&&!/^(\/|[A-Za-z]:[\\/]).+/.test(a)))?'请填写有效的'+method.value+'。':!state[1]&&!names.length?'请至少输入一个域名。':invalid?'请检查域名 '+invalid:''
+ if(msg){$('#error').textContent=msg;return}
+ $('#saved').textContent='已模拟保存 '+(names.length||1)+' 条规则\n'+summary
+}
+render()
+</script></html>

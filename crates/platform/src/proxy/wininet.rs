@@ -697,6 +697,7 @@ mod os {
             let auto = flags & PAC != 0;
             SystemProxyState {
                 services: vec![ServiceProxyState {
+                    disabled_local: Default::default(),
                     service: "WinINet / LAN".into(),
                     enabled: manual || auto,
                     http: manual

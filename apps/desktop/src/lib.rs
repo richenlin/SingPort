@@ -565,6 +565,21 @@ async fn tun_deploy(state: State<'_, Shell>) -> Result<(), Problem> {
 }
 
 #[tauri::command]
+fn rule_save(
+    state: State<'_, Shell>,
+    id: Option<uuid::Uuid>,
+    kind: String,
+    values: Vec<String>,
+    action: String,
+    applications: Vec<singport_domain::RuleApplication>,
+) -> Result<Value, Problem> {
+    let rules = state
+        .app
+        .save_rule_targets(id, &kind, &values, &action, &applications)?;
+    serde_json::to_value(rules).map_err(|e| Problem::internal(e.to_string()))
+}
+
+#[tauri::command]
 fn rule_add(
     state: State<'_, Shell>,
     kind: String,
@@ -903,6 +918,7 @@ pub fn run() {
             rules_list,
             rule_pick_applications,
             tun_deploy,
+            rule_save,
             rule_add,
             rule_update,
             rule_set_enabled,

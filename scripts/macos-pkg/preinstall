@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ "$(id -u)" = 0 ] && [ "${3:-}" = / ] || {
+    echo "Singport requires installation on the running system volume." >&2
+    exit 1
+}
+uid=$(stat -f %u /dev/console)
+[ "$uid" -ge 501 ] && [ "$uid" -lt 2147483647 ] && id -un "$uid" >/dev/null || {
+    echo "Sign in to a macOS desktop account before installing Singport." >&2
+    exit 1
+}
+# Record the console user, not the administrator who approved the installer.
+dir=$(cd "$(dirname "$0")" && pwd -P)
+umask 077
+printf '%s\n' "$uid" > "$dir/console-uid"

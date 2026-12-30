@@ -1,4 +1,4 @@
-import { defaultPacUrl, validPacUrl } from "./settings";
+import { defaultPacUrl, validPacUrl, ruleAppsOverlap } from "./settings";
 /**
  * The single door between the UI and the backend.
  *
@@ -82,8 +82,7 @@ export interface Backend {
   rules(): Promise<RuleView[]>;
   pickRuleApplications(): Promise<RuleApplication[]>;
   deployTun(): Promise<void>;
-  addRule(kind: string, value: string, action: string, applications: RuleApplication[]): Promise<RuleView[]>;
-  updateRule(id: string, kind: string, value: string, action: string, applications: RuleApplication[]): Promise<RuleView[]>;
+  saveRule(id: string | undefined, kind: string, values: string[], action: string, applications: RuleApplication[]): Promise<RuleView[]>;
   setRuleEnabled(id: string, enabled: boolean): Promise<RuleView[]>;
   removeRule(id: string): Promise<RuleView[]>;
   logs(limit: number): Promise<LogEntry[]>;
@@ -145,8 +144,7 @@ const tauriBackend: Backend = {
   rules: () => invoke<RuleView[]>("rules_list"),
   pickRuleApplications: () => invoke<RuleApplication[]>("rule_pick_applications"),
   deployTun: () => invoke<void>("tun_deploy"),
-  addRule: (kind, value, action, applications) => invoke<RuleView[]>("rule_add", { kind, value, action, applications }),
-  updateRule: (id, kind, value, action, applications) => invoke<RuleView[]>("rule_update", { id, kind, value, action, applications }),
+  saveRule: (id, kind, values, action, applications) => invoke<RuleView[]>("rule_save", { id: id ?? null, kind, values, action, applications }),
   setRuleEnabled: (id, enabled) => invoke<RuleView[]>("rule_set_enabled", { id, enabled }),
   removeRule: (id) => invoke<RuleView[]>("rule_remove", { id }),
   logs: (limit) => invoke<LogEntry[]>("logs_tail", { limit }),
@@ -1030,25 +1028,26 @@ const mockBackend: Backend = {
   deployTun: async () => {
     throw { code: "unsupported", key: "error.unsupported", detail: "仅桌面应用支持安装 TUN 组件", retryable: false };
   },
-  addRule: async (kind, value, action, applications) => {
-    await wait(60);
-    const trimmed = value.trim();
-    if (!trimmed) {
-      throw { code: "invalid_value", key: "error.invalid_value", detail: "规则内容不能为空", retryable: false };
+  saveRule: async (id, kind, values, action, applications) => {
+    const old = state.rules.find(r => r.id === id);
+    if (id && !old) throw { code: "not_found", key: "error.not_found", retryable: false };
+    let at = old ? state.rules.indexOf(old) : state.rules.length;
+    const rest = state.rules.filter(r => r !== old);
+    const overlap = (r: RuleView) => r.applications?.some(a => applications.some(b => ruleAppsOverlap(a, b)));
+    const any = (r: RuleView) => r.kind === "domain" && r.value === "*";
+    if (kind === "domain" && values[0] === "*") {
+      rest.forEach((r, i) => { if (overlap(r) && !any(r) && r.kind !== "process") at = Math.max(at, i + 1); });
+    } else {
+      const first = rest.findIndex(r => overlap(r) && any(r));
+      if (first >= 0) at = Math.min(at, first);
     }
-    state.rules.push({ id: `r${Date.now()}`, kind, value: trimmed, action, applications, enabled: true, position: state.rules.length });
-    log("info", "rules", `新增规则 ${kind} ${trimmed}`);
+    rest.splice(at, 0, ...values.map((value, i) => ({
+      id: i === 0 && id ? id : uuid(), kind, value, action, applications,
+      enabled: old?.enabled ?? true, position: at + i,
+    })));
+    state.rules = rest.map((r, position) => ({ ...r, position }));
     persist();
-    return state.rules.map((rule) => ({ ...rule }));
-  },
-  updateRule: async (id, kind, value, action, applications) => {
-    const rule = state.rules.find((item) => item.id === id);
-    if (!rule) throw { code: "not_found", key: "error.not_found", retryable: false };
-    const trimmed = value.trim();
-    if (!trimmed) throw { code: "invalid_value", key: "error.invalid_value", detail: "规则内容不能为空", retryable: false };
-    Object.assign(rule, { kind, value: trimmed, action, applications });
-    persist();
-    return state.rules.map((item) => ({ ...item }));
+    return state.rules.map(r => ({ ...r }));
   },
   setRuleEnabled: async (id, enabled) => {
     await wait(40);

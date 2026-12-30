@@ -53,6 +53,44 @@ impl App {
         self.rules()
     }
 
+    pub fn save_rule_targets(
+        &self,
+        id: Option<uuid::Uuid>,
+        kind: &str,
+        values: &[String],
+        action: &str,
+        applications: &[RuleApplication],
+    ) -> Result<Vec<RuleView>, Problem> {
+        let first = values
+            .first()
+            .ok_or_else(|| Problem::config("规则内容不能为空"))?;
+        let (kind, first, action, applications) = rule_fields(kind, first, action, applications)?;
+        if values.len() > 1
+            && (!matches!(
+                kind,
+                singport_store::RuleKind::Domain | singport_store::RuleKind::DomainSuffix
+            ) || values.iter().any(|v| v.trim() == "*"))
+        {
+            return Err(Problem::config("仅指定域名支持批量保存"));
+        }
+        let mut targets = vec![first.clone()];
+        let mut seen = std::collections::HashSet::from([first]);
+        for value in &values[1..] {
+            let normalized = normalize_typed_rule_value(kind, value, !applications.is_empty())?;
+            if seen.insert(normalized.clone()) {
+                targets.push(normalized);
+            }
+        }
+        if !self
+            .db()
+            .save_rule_targets(id, kind, &targets, action, &applications)
+            .map_err(error::from_store)?
+        {
+            return Err(Problem::new(ErrorCode::NotFound.as_str(), false).with_detail("规则不存在"));
+        }
+        self.rules()
+    }
+
     pub fn update_rule(
         &self,
         id: uuid::Uuid,
@@ -1156,6 +1194,44 @@ mod tests {
         let app = open();
         assert_eq!(app.rules().unwrap().len(), 2);
         assert!(!pending.exists());
+    }
+
+    #[test]
+    fn editor_batch_is_atomic_scoped_and_preserves_disabled_edits() {
+        let app = temp_app();
+        let apps = [singport_domain::RuleApplication::from_name("Cursor")];
+        let save = |id, values: &[&str]| {
+            app.save_rule_targets(
+                id,
+                "domain",
+                &values.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                "proxy",
+                &apps,
+            )
+        };
+        let any = save(None, &["*"]).unwrap()[0].id;
+        assert!(save(None, &["ok.test", "bad/url"]).is_err());
+        assert!(save(None, &["ok.test", "*"]).is_err());
+        assert!(save(Some(uuid::Uuid::new_v4()), &["a.test", "b.test"]).is_err());
+        assert!(
+            app.save_rule_targets(None, "domain", &["*".into()], "proxy", &[])
+                .is_err()
+        );
+        assert_eq!(app.rules().unwrap().len(), 1);
+        let rows = save(None, &["A.TEST.", "a.test", "b.test"]).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].id, any);
+        let id = rows[0].id;
+        app.set_rule_enabled(id, false).unwrap();
+        let rows = save(Some(id), &["c.test", "d.test"]).unwrap();
+        assert_eq!(rows[0].id, id);
+        assert!(!rows[0].enabled && !rows[1].enabled);
+        assert_eq!(rows[2].value, "b.test");
+        assert_eq!(rows[3].id, any);
+        assert!(rows.iter().all(|r| r.applications == apps));
+        let rows = save(Some(id), &["*"]).unwrap();
+        assert_eq!(rows[1].value, "b.test");
+        assert_eq!(rows[2].id, id);
     }
 
     #[test]

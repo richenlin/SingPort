@@ -1,0 +1,19 @@
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Tauri normally ties the sidecar to the optional PATH feature. Keep
+         both executables mandatory even without PATH and shortcuts. -->
+    <ComponentGroup Id="SingportRequiredBinaries">
+      <ComponentRef Id="Path" />
+      <ComponentRef Id="singport_core_sing_box.exe" />
+    </ComponentGroup>
+    <!-- CostFinalize resolves INSTALLDIR and adds the trailing backslash.
+         Reject unsupported paths before removing a previous installation. -->
+    <CustomAction Id="RejectUnsupportedTunPath"
+                  Error="Singport TUN requires C:\Program Files\Singport. Use the default installation folder." />
+    <InstallExecuteSequence>
+      <Custom Action="RejectUnsupportedTunPath" After="CostFinalize"><![CDATA[
+        NOT (REMOVE~="ALL") AND (INSTALLDIR ~<> "C:\Program Files\Singport\")
+      ]]></Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

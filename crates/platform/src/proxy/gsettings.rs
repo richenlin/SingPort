@@ -185,6 +185,7 @@ impl Backend for GSettings {
         let auto = current[MODE] == "'auto'";
         SystemProxyState {
             services: vec![ServiceProxyState {
+                disabled_local: Default::default(),
                 service: "GSettings".into(),
                 enabled: manual || auto,
                 http: manual.then(|| endpoint(current, "http")).flatten(),

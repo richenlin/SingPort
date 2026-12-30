@@ -6,7 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root_manifest.display());
     let version = workspace_package_version(&root_manifest);
     println!("cargo:rustc-env=SINGPORT_VERSION={version}");
-    embed_components(&manifest_dir.join("embedded-cores"));
+    embed_components(&manifest_dir.join("embedded-cores"), &version);
     tauri_build::build()
 }
 
@@ -47,7 +47,7 @@ fn workspace_package_version(path: &Path) -> String {
 
 // Keep recovery independent of the installed sidecars, including on Windows
 // where the install destination and the original resources can be identical.
-fn embed_components(dir: &Path) {
+fn embed_components(dir: &Path, version: &str) {
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha256};
     use std::{fs, io::Write};
@@ -62,6 +62,7 @@ fn embed_components(dir: &Path) {
         )),
     )];
     if windows {
+        verify_windows_bundle(dir, &files[0].1, version);
         for name in [
             "singport-helper.exe",
             "wintun.dll",
@@ -95,4 +96,34 @@ fn embed_components(dir: &Path) {
     }
     code.push_str("];");
     fs::write(out.join("components.rs"), code).unwrap();
+}
+
+// The repair payload reuses the ordinary core. Reject stale --no-stage
+// inputs and post-manifest signing changes before building either installer.
+fn verify_windows_bundle(dir: &Path, sidecar: &Path, version: &str) {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let tun = dir.join("windows-tun");
+    let mut expected = format!("singport-helper {version}\n");
+    for name in ["singport-helper.exe", "sing-box.exe", "wintun.dll"] {
+        let path = tun.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(!bytes.is_empty(), "empty Windows component {name}");
+        let hash = Sha256::digest(&bytes);
+        if name == "sing-box.exe" {
+            assert_eq!(
+                hash,
+                Sha256::digest(fs::read(sidecar).unwrap()),
+                "TUN and repair cores differ"
+            );
+        }
+        expected.push_str(&format!("{hash:x} *{name}\n"));
+    }
+    let manifest = fs::read_to_string(tun.join("bundle-v2.sha256")).unwrap();
+    assert_eq!(
+        manifest.replace("\r\n", "\n"),
+        expected,
+        "stale Windows TUN manifest"
+    );
 }

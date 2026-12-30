@@ -227,6 +227,7 @@ export function ConnectionPage() {
         : phase === "failed" && mode === "tun"
           ? t("connection.failedTun")
           : phaseHeadline(t, phase);
+  const transitioning = phase === "connecting" || phase === "disconnecting";
   const subline = preflightFailure
     ? t("connection.failedPreflightSub")
     : phase === "failed" && mode === "tun"
@@ -272,23 +273,25 @@ export function ConnectionPage() {
           <Motif />
           <div className="status-eyebrow">01 / CONNECTION</div>
           <h2 className="status-headline">
-            {headline}
+            <span className="connection-indicator" data-phase={phase} role="img" aria-label={headline} title={headline}>
+              <Icon name={transitioning ? "refresh" : phase === "connected" ? "check" : "close"}
+                size={19} strokeWidth={transitioning ? 2 : 3} className={transitioning ? "spin" : undefined} />
+            </span>
             {health ? (
-              <span className="badge" style={{ marginLeft: 12, verticalAlign: "middle" }}
+              <span className="badge"
                 title={[health.checked && new Date(health.checked).toLocaleString(), health.reason].filter(Boolean).join(" · ")}
                 data-tone={health.state === "healthy" ? "ok" : health.state === "unavailable" ? "danger" : "warn"}>
                 {health.state === "healthy" ? t("connection.probe.ok", { ms: connection.nodeProbe?.latencyMs ?? 0 }) : t("health." + health.state)}
               </span>
             ) : phase === "connected" && connection.nodeProbe ? (
               connection.nodeProbe.status === "ok" ? (
-                <span className="badge" data-tone="ok" style={{ marginLeft: 12, verticalAlign: "middle" }}>
+                <span className="badge" data-tone="ok">
                   {t("connection.probe.ok", { ms: connection.nodeProbe.latencyMs ?? 0 })}
                 </span>
               ) : (
                 <span
                   className="badge"
                   data-tone="danger"
-                  style={{ marginLeft: 12, verticalAlign: "middle" }}
                   title={connection.nodeProbe.detail}
                 >
                   {t("connection.probe.unavailable")}
@@ -432,7 +435,7 @@ export function ConnectionPage() {
         ) : null}
 
         {connection.routingWarnings?.length ? (
-          <section className="panel" style={{ marginTop: 16 }}>
+          <section className="panel routing-notices">
             <div className="panel-body">
               {connection.routingWarnings.map((warning) => (
                 <p className="field-hint" key={warning} style={{ color: "var(--warn)" }}>{probeIssue && warning.endsWith(probeIssue) ? warning.slice(0, -probeIssue.length) : warning}</p>
