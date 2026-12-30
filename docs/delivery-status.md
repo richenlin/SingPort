@@ -317,3 +317,11 @@ Windows x64 使用项目固定的 [sing-box 1.14.4 官方发行包](https://gith
 $env:SINGPORT_TEST_SING_BOX = (Resolve-Path dist/singport-core-sing-box.exe).Path
 cargo test --locked -p singport-config --lib real_forwarding -- --ignored --test-threads=1
 ~~~
+
+## Windows 节点连接失败诊断
+
+全局连接在接管前探测失败会显示连接失败原因。规则和直连模式的节点探测只更新状态卡片，保留已建立的本地入口。首次下载 PAC 失败时继续沿用原来的缓存或内置规则回退策略，同时在警告中显示已确认的节点错误。
+
+诊断只读取探测开始后新增的内核日志，按目标主机、端口和代理出站筛选。程序仅展示预定义的原因和建议，未知错误保留通用提示。UDP 节点探测超时表示规定时间内未完成探测，无法据此判断端口是否被封锁。
+
+Windows 回归用例 hysteria2_connection_failures_report_the_actual_cause 使用临时自签名证书、错误测试密码及不响应的本地 UDP 套接字。覆盖证书不受信任、认证失败、UDP 超时、首次 PAC 下载失败和规则模式下探测失败。前端生命周期测试检查提示可见性和断开后的清理。
