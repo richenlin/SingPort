@@ -41,7 +41,7 @@ def main():
     results = []
     try:
         for mode in ['lease-close', 'parent-sigkill', 'hup-int-term', 'core-exits-first']:
-            with tempfile.TemporaryDirectory(prefix='v2rayr-native-') as temp:
+            with tempfile.TemporaryDirectory(prefix='singport-native-') as temp:
                 root = pathlib.Path(temp); listen = port()
                 config = root / 'config.json'
                 config.write_text(json.dumps({'inbounds':[{'type':'mixed','listen':'127.0.0.1','listen_port':listen}],

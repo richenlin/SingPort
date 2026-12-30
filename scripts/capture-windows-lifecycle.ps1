@@ -5,12 +5,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
-if (-not ('V2rayrEvidence.WinInet' -as [type])) {
+if (-not ('SingportEvidence.WinInet' -as [type])) {
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-namespace V2rayrEvidence {
+namespace SingportEvidence {
   public static class WinInet {
     [StructLayout(LayoutKind.Explicit)] struct Value {
       [FieldOffset(0)] public uint Number;
@@ -54,10 +54,10 @@ $flagError = 0
 $serverError = 0
 $bypassError = 0
 $pacError = 0
-$flags = [V2rayrEvidence.WinInet]::Read(1, [ref]$flagError)
-$server = [V2rayrEvidence.WinInet]::Read(2, [ref]$serverError)
-$bypass = [V2rayrEvidence.WinInet]::Read(3, [ref]$bypassError)
-$pac = [V2rayrEvidence.WinInet]::Read(4, [ref]$pacError)
+$flags = [SingportEvidence.WinInet]::Read(1, [ref]$flagError)
+$server = [SingportEvidence.WinInet]::Read(2, [ref]$serverError)
+$bypass = [SingportEvidence.WinInet]::Read(3, [ref]$bypassError)
+$pac = [SingportEvidence.WinInet]::Read(4, [ref]$pacError)
 @{
     capturedAt = (Get-Date).ToString('o')
     account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -74,7 +74,7 @@ $pac = [V2rayrEvidence.WinInet]::Read(4, [ref]$pacError)
     bypassQueryRefused = ($bypassError -ne 0)
 } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvidenceDir 'wininet.json')
 Get-CimInstance Win32_Process |
-    Where-Object { $_.Name -match 'v2ray|xray|sing-box|mihomo|msedgewebview2' } |
+    Where-Object { $_.Name -match 'v2ray|sing-box|msedgewebview2' } |
     Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CreationDate,CommandLine |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $EvidenceDir 'processes.json')
 Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |

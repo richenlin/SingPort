@@ -40,14 +40,14 @@ jobs:
             sudo apt-get install -y -o Acquire::Retries=5 dbus dconf-gsettings-backend gsettings-desktop-schemas
           fi
           export XDG_CONFIG_HOME="$(mktemp -d)"
-          export XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=dconf V2RAYR_TEST_GSETTINGS=1
-          dbus-run-session -- cargo test -p v2rayr-platform --locked real_gsettings_round_trip -- --ignored
+          export XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=dconf SINGPORT_TEST_GSETTINGS=1
+          dbus-run-session -- cargo test -p singport-platform --locked real_gsettings_round_trip -- --ignored
       - name: Verify HTTPS WebDAV conditional writes
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          cargo build --locked -p v2rayr-cli
-          V2RAYR_TEST_CLI="$PWD/target/debug/v2rayr" python3 apps/cli/tests/fixtures/webdav_https.py
+          cargo build --locked -p singport-cli
+          SINGPORT_TEST_CLI="$PWD/target/debug/singport" python3 apps/cli/tests/fixtures/webdav_https.py
       - run: cargo build --workspace --release
 
   ui:
@@ -68,6 +68,7 @@ jobs:
           cache-dependency-path: ui/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - run: pnpm run test:lifecycle
       - run: pnpm build
 
   desktop:
@@ -135,6 +136,12 @@ jobs:
       - name: Build installers into dist/
         shell: bash
         run: bash scripts/package-desktop.sh
+      - name: Verify Naive and WireGuard forwarding with the packaged Windows core
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:SINGPORT_TEST_SING_BOX = (Resolve-Path dist/singport-core-sing-box.exe).Path
+          cargo test --locked -p singport-config --lib real_forwarding -- --ignored --test-threads=1
       - name: Verify the installed Windows TUN bundle
         timeout-minutes: 10
         if: runner.os == 'Windows'
@@ -142,7 +149,7 @@ jobs:
         run: ./scripts/test-windows-tun-package.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: v2rayR-${{ matrix.os }}
+          name: Singport-${{ matrix.os }}
           if-no-files-found: error
           path: dist/*
 
@@ -157,7 +164,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: v2rayR-*
+          pattern: Singport-*
           path: release-artifacts
       - name: Publish verified installers as a prerelease
         env:

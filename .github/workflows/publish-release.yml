@@ -37,7 +37,7 @@ jobs:
           PY
       - uses: actions/download-artifact@v4
         with:
-          pattern: v2rayR-*
+          pattern: Singport-*
           path: release-artifacts
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}

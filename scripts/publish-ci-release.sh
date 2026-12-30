@@ -17,7 +17,7 @@ import sys
 source, target = map(pathlib.Path, sys.argv[1:])
 records = []
 for platform in ("macos-15", "windows-2022", "ubuntu-22.04"):
-    folder = source / ("v2rayR-" + platform)
+    folder = source / ("Singport-" + platform)
     manifest = folder / "SHA256SUMS"
     names = set()
     for line in manifest.read_text().splitlines():

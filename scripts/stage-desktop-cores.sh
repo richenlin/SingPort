@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage native Tauri sidecars from checksum-verified upstream release archives.
+# Stage the native Tauri sidecar from the checksum-verified upstream release archive.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 triple=$(rustc -vV | awk '/^host:/ {print $2}')
@@ -8,41 +8,26 @@ case "$triple" in
   *-pc-windows-msvc) ext=.exe ;;
   *) echo "Unsupported desktop target: $triple" >&2; exit 1 ;;
 esac
-cargo build --locked -p v2rayr-cli
+cargo build --locked -p singport-cli
 work=$(mktemp -d)
 stage=$(mktemp -d apps/desktop/.embedded-cores.XXXXXX)
 trap 'rm -rf -- "$work" "$stage"' EXIT
-mkdir -p "$stage/xray-assets" "$stage/licenses"
+mkdir -p "$stage/licenses"
 download() {
-  local kind=$1 attempt
+  local attempt
   for attempt in 1 2 3; do
-    if "./target/debug/v2rayr$ext" --home "$work/$kind" install "$kind"; then
+    if "./target/debug/singport$ext" --home "$work/sing-box" install sing-box; then
       return 0
     fi
     if (( attempt < 3 )); then sleep "$((attempt * 2))"; fi
   done
   return 1
 }
-for kind in sing-box xray; do
-  download "$kind" &
-  if [[ $kind == sing-box ]]; then sing_pid=$!; else xray_pid=$!; fi
-done
-sing_status=0
-xray_status=0
-wait "$sing_pid" || sing_status=$?
-wait "$xray_pid" || xray_status=$?
-if (( sing_status != 0 || xray_status != 0 )); then
-  echo "Unable to prepare both verified desktop cores" >&2
-  exit 1
-fi
-for kind in sing-box xray; do
-  install -m 0755 "$work/$kind/data/cores/$kind$ext" "$stage/v2rayr-core-$kind-$triple$ext"
-  cp "$work/$kind/data/cores/$kind-LICENSE" "$stage/licenses/"
-done
-for file in geoip.dat geosite.dat; do
-  cp "$work/xray/data/cores/$file" "$stage/xray-assets/"
-done
+download
+install -m 0755 "$work/sing-box/data/cores/sing-box$ext" "$stage/singport-core-sing-box-$triple$ext"
+cp "$work/sing-box/data/cores/sing-box-LICENSE" "$stage/licenses/"
 if [[ "$triple" == *-pc-windows-msvc ]]; then
+  install -m 0644 "$work/sing-box/data/cores/libcronet.dll" "$stage/libcronet.dll"
   case "$triple" in
     x86_64-*) wintun_arch=amd64 ;;
     aarch64-*) wintun_arch=arm64 ;;
@@ -55,14 +40,14 @@ if [[ "$triple" == *-pc-windows-msvc ]]; then
   mkdir -p "$stage/windows-tun"
   unzip -p "$wintun_zip" "wintun/bin/$wintun_arch/wintun.dll" > "$stage/windows-tun/wintun.dll"
   unzip -p "$wintun_zip" wintun/LICENSE.txt > "$stage/windows-tun/Wintun-LICENSE.txt"
-  cargo build --locked --release -p v2rayr-helper
-  install -m 0755 target/release/v2rayr-helper.exe "$stage/windows-tun/v2rayr-helper.exe"
+  cargo build --locked --release -p singport-helper
+  install -m 0755 target/release/singport-helper.exe "$stage/windows-tun/singport-helper.exe"
   install -m 0755 "$work/sing-box/data/cores/sing-box.exe" "$stage/windows-tun/sing-box.exe"
-  helper_version=$(./target/release/v2rayr-helper.exe --version | tr -d '\r')
+  helper_version=$(./target/release/singport-helper.exe --version | tr -d '\r')
   (
     cd "$stage/windows-tun"
     printf '%s\n' "$helper_version"
-    sha256sum --binary v2rayr-helper.exe sing-box.exe wintun.dll
+    sha256sum --binary singport-helper.exe sing-box.exe wintun.dll
   ) > "$stage/windows-tun/bundle-v2.sha256"
 fi
 rm -rf -- apps/desktop/embedded-cores

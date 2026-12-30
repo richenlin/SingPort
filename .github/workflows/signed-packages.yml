@@ -54,7 +54,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if (!$env:CERT -or !$env:CERT_PASSWORD) { throw "Windows signing certificate is missing" }
-          $path = Join-Path $env:RUNNER_TEMP "v2rayr.pfx"
+          $path = Join-Path $env:RUNNER_TEMP "singport.pfx"
           try {
             [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:CERT))
             $cert = Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:CERT_PASSWORD -AsPlainText -Force)
@@ -117,24 +117,24 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          cargo build --locked --release -p v2rayr-helper
+          cargo build --locked --release -p singport-helper
           version=$(bash scripts/app-version.sh)
-          mkdir -p apps/desktop/target/release/bundle/helper
-          helper=v2rayr-helper
-          if [ "$RUNNER_OS" = Windows ]; then helper=v2rayr-helper.exe; fi
-          payload="apps/desktop/target/release/bundle/helper/v2rayr-helper-${{ matrix.id }}-${version}.tar.gz"
+          mkdir -p target/release/bundle/helper
+          helper=singport-helper
+          if [ "$RUNNER_OS" = Windows ]; then helper=singport-helper.exe; fi
+          payload="target/release/bundle/helper/singport-helper-${{ matrix.id }}-${version}.tar.gz"
           tar -czf "$payload" -C target/release "$helper"
           ui/node_modules/.bin/tauri signer sign --app-version "$version" "$payload"
       - name: Verify macOS signing and notarization
         if: runner.os == 'macOS'
         run: |
-          codesign --verify --deep --strict apps/desktop/target/release/bundle/macos/v2rayR.app
-          xcrun stapler validate apps/desktop/target/release/bundle/macos/v2rayR.app
+          codesign --verify --deep --strict target/release/bundle/macos/Singport.app
+          xcrun stapler validate target/release/bundle/macos/Singport.app
       - name: Verify Windows installer signatures
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $installers = Get-ChildItem apps/desktop/target/release/bundle -Recurse -File | Where-Object { $_.Extension -in ".msi", ".exe" }
+          $installers = Get-ChildItem target/release/bundle -Recurse -File | Where-Object { $_.Extension -in ".msi", ".exe" }
           if (!$installers) { throw "No Windows installers found" }
           foreach ($installer in $installers) {
             $signature = Get-AuthenticodeSignature $installer.FullName
@@ -145,15 +145,15 @@ jobs:
           name: signed-${{ matrix.id }}
           if-no-files-found: error
           path: |
-            apps/desktop/target/release/bundle/**/*.dmg
-            apps/desktop/target/release/bundle/**/*.app.tar.gz
-            apps/desktop/target/release/bundle/**/*.msi
-            apps/desktop/target/release/bundle/**/*-setup.exe
-            apps/desktop/target/release/bundle/**/*.AppImage
-            apps/desktop/target/release/bundle/**/*.deb
-            apps/desktop/target/release/bundle/**/*.rpm
-            apps/desktop/target/release/bundle/helper/*.tar.gz
-            apps/desktop/target/release/bundle/**/*.sig
+            target/release/bundle/**/*.dmg
+            target/release/bundle/**/*.app.tar.gz
+            target/release/bundle/**/*.msi
+            target/release/bundle/**/*-setup.exe
+            target/release/bundle/**/*.AppImage
+            target/release/bundle/**/*.deb
+            target/release/bundle/**/*.rpm
+            target/release/bundle/helper/*.tar.gz
+            target/release/bundle/**/*.sig
 
   manifest:
     needs: bundle
@@ -174,13 +174,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y minisign
-          printf '%s' "$UPDATER_PUBLIC_KEY" | base64 -d > "$RUNNER_TEMP/v2rayr.pub"
+          printf '%s' "$UPDATER_PUBLIC_KEY" | base64 -d > "$RUNNER_TEMP/singport.pub"
           count=0
           while IFS= read -r -d '' signature; do
             payload="${signature%.sig}"
             test -f "$payload"
-            base64 -d "$signature" > "$RUNNER_TEMP/v2rayr.minisig"
-            minisign -V -p "$RUNNER_TEMP/v2rayr.pub" -x "$RUNNER_TEMP/v2rayr.minisig" -m "$payload"
+            base64 -d "$signature" > "$RUNNER_TEMP/singport.minisig"
+            minisign -V -p "$RUNNER_TEMP/singport.pub" -x "$RUNNER_TEMP/singport.minisig" -m "$payload"
             count=$((count + 1))
           done < <(find signed -type f -name '*.sig' -print0)
           test "$count" -ge 7
