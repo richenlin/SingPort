@@ -13,7 +13,7 @@ pub(crate) fn uses_udp(profile: &Profile) -> bool {
     matches!(
         profile.protocol,
         Protocol::Hysteria2 { .. } | Protocol::Tuic(_) | Protocol::WireGuard(_)
-    ) || matches!(&profile.protocol,Protocol::Naive(n) if n.quic)
+    ) || matches!(&profile.protocol, Protocol::Naive(n) if n.quic)
         || matches!(profile.transport, Transport::Quic { .. })
 }
 
@@ -132,7 +132,7 @@ fn classify(cause: &str, udp: bool) -> Option<&'static str> {
         } else if has(&["no such host", "name resolution", "dns:", "lookup "]) {
             "节点域名解析失败。请检查服务器地址和 DNS 设置。"
         } else if has(&["connection refused", "actively refused"]) {
-            "节点拒绝连接。请检查服务器端口及服务是否运行。"
+            "连接被拒绝。请检查节点端口和目标服务是否正常运行。"
         } else if has(&["timeout", "timed out", "context deadline exceeded"]) {
             timeout(udp)
         } else if has(&[
@@ -196,7 +196,7 @@ mod tests {
             ("dial tcp: lookup server: no such host", "DNS"),
             (
                 "connectex: No connection could be made because the target machine actively refused it",
-                "拒绝连接",
+                "连接被拒绝",
             ),
             ("context deadline exceeded", "UDP 节点探测超时"),
             ("timeout: no recent network activity", "UDP 节点探测超时"),
