@@ -1,13 +1,12 @@
-//! The sing-box / mihomo control API (Clash-compatible).
+//! The sing-box control API (Clash-compatible).
 //!
 //! sing-box always exposes `clash_api`, which is how the connection page gets
-//! live speeds and how "test this node through the running kernel" works. Xray
-//! has no such API, so the caller falls back to a local TCP probe.
+//! live speeds and how "test this node through the running kernel" works.
 
 use std::time::Duration;
 
 use serde_json::Value;
-use v2rayr_domain::CoreKind;
+use singport_domain::CoreKind;
 
 use crate::EngineError;
 
@@ -160,7 +159,7 @@ impl ClashClient {
 
     /// Which kernels expose this API at all.
     pub fn available_for(core: CoreKind) -> bool {
-        matches!(core, CoreKind::SingBox | CoreKind::Mihomo)
+        matches!(core, CoreKind::SingBox)
     }
 }
 
@@ -261,10 +260,8 @@ mod tests {
     }
 
     #[test]
-    fn only_singbox_and_mihomo_expose_the_api() {
+    fn singbox_exposes_the_api() {
         assert!(ClashClient::available_for(CoreKind::SingBox));
-        assert!(ClashClient::available_for(CoreKind::Mihomo));
-        assert!(!ClashClient::available_for(CoreKind::Xray));
     }
 
     #[test]

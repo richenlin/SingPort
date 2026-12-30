@@ -17,7 +17,7 @@ use windows_sys::Win32::{
 
 use super::{BRIDGE_CORE, DLL, HELPER, MANIFEST, ROOT, RUNTIME, invalid, regular, wide};
 
-const DIRECTORIES: [&str; 3] = [r"C:\Program Files", r"C:\Program Files\v2rayR", ROOT];
+const DIRECTORIES: [&str; 3] = [r"C:\Program Files", r"C:\Program Files\Singport", ROOT];
 const PAYLOAD: [&str; 3] = [HELPER, BRIDGE_CORE, DLL];
 const READ_EXECUTE: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
 
@@ -56,7 +56,7 @@ unsafe fn wide_len(text: *const u16) -> usize {
     length
 }
 
-fn check_acl(path: &str) -> io::Result<()> {
+pub(super) fn check_acl(path: &str) -> io::Result<()> {
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
@@ -140,7 +140,7 @@ pub fn validate_install() -> io::Result<()> {
     for entry in std::fs::read_dir(ROOT)? {
         let name = entry?.file_name();
         if ![
-            "v2rayr-helper.exe",
+            "singport-helper.exe",
             "sing-box.exe",
             "wintun.dll",
             "Wintun-LICENSE.txt",
@@ -161,7 +161,7 @@ pub fn validate_install() -> io::Result<()> {
         .take(1024)
         .read_to_string(&mut manifest)?;
     let mut lines = manifest.lines();
-    if lines.next() != Some(concat!("v2rayr-helper ", env!("CARGO_PKG_VERSION"))) {
+    if lines.next() != Some(concat!("singport-helper ", env!("CARGO_PKG_VERSION"))) {
         return Err(invalid("Windows TUN 组件版本不匹配，请升级或修复安装"));
     }
     for path in PAYLOAD {

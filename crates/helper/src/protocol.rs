@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::authorize::Token;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case")]
 pub enum HelperRequest {
@@ -52,6 +54,28 @@ pub enum HelperResponse {
         code: String,
         message: String,
     },
+}
+
+/// Parse one request line and check the per-request token it must carry.
+/// A request without a matching token is refused with `permission_denied`;
+/// malformed JSON is reported as `invalid_value`.
+pub fn authorize_request_line(token: &Token, line: &str) -> Result<HelperRequest, HelperResponse> {
+    let value: serde_json::Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => return Err(HelperResponse::error("invalid_value", error.to_string())),
+    };
+    let authorized = value
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|candidate| token.matches(candidate));
+    if !authorized {
+        return Err(HelperResponse::error(
+            "permission_denied",
+            "helper token mismatch",
+        ));
+    }
+    serde_json::from_value(value)
+        .map_err(|error| HelperResponse::error("invalid_value", error.to_string()))
 }
 
 impl HelperResponse {
@@ -113,5 +137,30 @@ mod tests {
     #[test]
     fn unknown_actions_are_rejected() {
         assert!(serde_json::from_str::<HelperRequest>(r#"{"action":"format-disk"}"#).is_err());
+    }
+
+    #[test]
+    fn every_request_must_carry_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = Token::create(&dir.path().join("helper.token")).expect("token");
+        let ok = format!(r#"{{"action":"status","token":"{}"}}"#, token.expose());
+        assert_eq!(
+            authorize_request_line(&token, &ok).expect("authorised"),
+            HelperRequest::Status
+        );
+        for refused in [
+            r#"{"action":"status"}"#.to_owned(),
+            r#"{"action":"status","token":"wrong"}"#.to_owned(),
+        ] {
+            let response = authorize_request_line(&token, &refused).expect_err("refused");
+            assert!(
+                matches!(response, HelperResponse::Error { ref code, .. } if code == "permission_denied"),
+                "{response:?}"
+            );
+        }
+        let response = authorize_request_line(&token, "not json").expect_err("malformed");
+        assert!(
+            matches!(response, HelperResponse::Error { ref code, .. } if code == "invalid_value")
+        );
     }
 }

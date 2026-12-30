@@ -52,7 +52,16 @@ pub fn dispatch() {
         }
     }
     #[cfg(windows)]
-    crate::process::hide_console(&mut command);
+    {
+        // Restart Manager can terminate both copies of the desktop executable
+        // together. In that case the lease reader cannot run cleanup. Enrol
+        // before spawn so even a simultaneous kill cannot strand the core.
+        if let Err(error) = singport_platform::tun::windows::guard_core_lifetime() {
+            eprintln!("core guardian: cannot protect core lifetime: {error}");
+            std::process::exit(1);
+        }
+        crate::process::hide_console(&mut command);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -74,14 +83,13 @@ pub fn dispatch() {
     // Observe exit without reaping. The main thread retains Child and the PID
     // remains reserved until all signals have been sent.
     observe_exit(&child, tx);
-    match rx.recv() {
-        Ok(Event::ChildExited) => {
-            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-            std::process::exit(code);
-        }
+    // A crashed core leaves a dead proxy even when the client still owns
+    // the lease. Recover here without waiting for a responsive UI to poll.
+    let exited = match rx.recv() {
+        Ok(Event::ChildExited) => true,
         Err(_) => std::process::exit(1),
-        Ok(Event::LeaseClosed) => {}
-    }
+        Ok(Event::LeaseClosed) => false,
+    };
     // Retry transient failures. Permanent failures retain the journal
     // for startup recovery; never discard the user's original settings.
     let (done, recovery) = std::sync::mpsc::channel();
@@ -96,6 +104,10 @@ pub fn dispatch() {
         let _ = done.send(());
     });
     let _ = recovery.recv_timeout(Duration::from_secs(8));
+    if exited {
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        std::process::exit(code);
+    }
     if matches!(child.try_wait(), Ok(Some(_))) {
         std::process::exit(0);
     }
@@ -128,14 +140,16 @@ enum Event {
 
 fn restore(path: &Path, original: Option<&[u8]>) -> bool {
     restore_with(path, original, |snapshot| {
-        v2rayr_platform::proxy::system_proxy().restore(snapshot)
+        singport_platform::proxy::system_proxy().restore(snapshot)
     })
 }
 
 fn restore_with(
     path: &Path,
     original: Option<&[u8]>,
-    apply: impl FnOnce(&v2rayr_platform::TakeoverSnapshot) -> Result<(), v2rayr_platform::PlatformError>,
+    apply: impl FnOnce(
+        &singport_platform::TakeoverSnapshot,
+    ) -> Result<(), singport_platform::PlatformError>,
 ) -> bool {
     let Some(raw) = original else {
         return true;
@@ -144,7 +158,7 @@ fn restore_with(
     if std::fs::read(path).ok().as_deref() != Some(raw) {
         return true;
     }
-    let Ok(snapshot) = serde_json::from_slice::<v2rayr_platform::TakeoverSnapshot>(raw) else {
+    let Ok(snapshot) = serde_json::from_slice::<singport_platform::TakeoverSnapshot>(raw) else {
         return false;
     };
     if let Err(error) = apply(&snapshot) {
@@ -247,7 +261,7 @@ mod tests {
         let replacement = br#"{"services":[],"applied_at_ms":2}"#;
         assert!(!restore_with(&path, Some(SNAPSHOT), |_| {
             std::fs::write(&path, replacement).unwrap();
-            Err(v2rayr_platform::PlatformError::InvalidState(
+            Err(singport_platform::PlatformError::InvalidState(
                 "injected failure".into(),
             ))
         }));

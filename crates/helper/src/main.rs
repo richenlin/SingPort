@@ -1,4 +1,4 @@
-//! `v2rayr-helper`: the only binary that may touch privileged system state.
+//! `singport-helper`: the only binary that may touch privileged system state.
 //!
 //! Linux TUN has a separate administrator-authorized pipe lease. Legacy
 //! unprivileged operations retain their JSON request/response format.
@@ -8,20 +8,24 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use v2rayr_helper::authorize::{Token, default_token_path};
-use v2rayr_helper::ops::execute;
-use v2rayr_helper::protocol::{HelperRequest, HelperResponse, ProxySpec};
-use v2rayr_platform::autostart::LaunchAgentAutostart;
-use v2rayr_platform::proxy::MacOsSystemProxy;
+use singport_helper::authorize::{Token, default_token_path};
+use singport_helper::ops::execute;
+use singport_helper::protocol::{HelperRequest, HelperResponse, ProxySpec, authorize_request_line};
+use singport_platform::autostart::LaunchAgentAutostart;
+use singport_platform::proxy::MacOsSystemProxy;
 
 #[derive(Parser, Debug)]
-#[command(name = "v2rayr-helper", version, about = "v2rayR privileged helper")]
+#[command(
+    name = "singport-helper",
+    version,
+    about = "Singport privileged helper"
+)]
 struct Cli {
     /// Token file created by the app.
-    #[arg(long, env = "V2RAYR_HELPER_TOKEN_FILE", global = true)]
+    #[arg(long, env = "SINGPORT_HELPER_TOKEN_FILE", global = true)]
     token_file: Option<PathBuf>,
     /// Token value, for scripted use.
-    #[arg(long, env = "V2RAYR_HELPER_TOKEN", global = true)]
+    #[arg(long, env = "SINGPORT_HELPER_TOKEN", global = true)]
     token: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -89,23 +93,23 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::TunStdio) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        return v2rayr_helper::tun::serve();
+        return singport_helper::tun::serve();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         bail!("TUN helper is not available on this platform");
     }
     #[cfg(windows)]
     match &cli.command {
         Command::TunPipeV2 { nonce, caller } => {
-            return v2rayr_helper::tun::serve_windows(nonce, *caller);
+            return singport_helper::tun::serve_windows(nonce, *caller);
         }
-        Command::TunRecoverV2 => return v2rayr_helper::tun::recover_windows(),
+        Command::TunRecoverV2 => return singport_helper::tun::recover_windows(),
         Command::TunVerifyInstallV2 => {
-            return Ok(v2rayr_platform::tun::windows::validate_install()?);
+            return Ok(singport_platform::tun::windows::validate_install()?);
         }
         _ => {}
     }
     #[cfg(windows)]
-    if v2rayr_platform::tun::windows::is_admin() {
+    if singport_platform::tun::windows::is_admin() {
         bail!("only Windows TUN lease or recovery may run elevated");
     }
     // Legacy commands accept caller paths and are never privileged.
@@ -114,8 +118,10 @@ fn main() -> anyhow::Result<()> {
         bail!("only tun-stdio may run with elevated privileges");
     }
     if matches!(cli.command, Command::TunCapabilities) {
-        if v2rayr_platform::tun::RULE_ROUTING_SUPPORTED {
-            println!("tun-rules-v1");
+        if singport_platform::tun::RULE_ROUTING_SUPPORTED {
+            println!("{}", singport_platform::tun::RULE_CAPABILITY);
+        } else {
+            println!("{}", singport_platform::tun::GLOBAL_CAPABILITY);
         }
         return Ok(());
     }
@@ -127,6 +133,16 @@ fn main() -> anyhow::Result<()> {
         return serve(&token, &proxy, &autostart);
     }
 
+    // Every one-shot request must present the token as well.
+    let candidate = cli
+        .token
+        .clone()
+        .context("--token (or SINGPORT_HELPER_TOKEN) is required for every helper request")?;
+    if !token.matches(&candidate) {
+        let response = HelperResponse::error("permission_denied", "helper token mismatch");
+        println!("{}", serde_json::to_string(&response)?);
+        std::process::exit(77);
+    }
     let request = into_request(cli.command)?;
     let response = execute(&request, &proxy, &autostart);
     print_response(&response)
@@ -137,19 +153,11 @@ fn load_token(cli: &Cli) -> anyhow::Result<Token> {
         .token_file
         .clone()
         .or_else(|| {
-            std::env::var_os("V2RAYR_HOME")
+            std::env::var_os("SINGPORT_HOME")
                 .map(|root| default_token_path(&PathBuf::from(root).join("runtime")))
         })
-        .context("either --token-file or V2RAYR_HOME must be provided")?;
-    let stored = Token::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    if let Some(candidate) = &cli.token
-        && !stored.matches(candidate)
-    {
-        let response = HelperResponse::error("permission_denied", "helper token mismatch");
-        println!("{}", serde_json::to_string(&response)?);
-        std::process::exit(77);
-    }
-    Ok(stored)
+        .context("either --token-file or SINGPORT_HOME must be provided")?;
+    Token::load(&path).with_context(|| format!("loading {}", path.display()))
 }
 
 fn into_request(command: Command) -> anyhow::Result<HelperRequest> {
@@ -201,15 +209,27 @@ fn serve(
     std::io::stdin().read_to_string(&mut buffer)?;
     let mut out = std::io::stdout();
     for line in buffer.lines().filter(|line| !line.trim().is_empty()) {
-        let response = match serde_json::from_str::<HelperRequest>(line) {
+        let response = match authorize_request_line(token, line) {
             Ok(request) => execute(&request, proxy, autostart),
-            Err(error) => HelperResponse::error("invalid_value", error.to_string()),
+            Err(response) => {
+                let refused = matches!(
+                    &response,
+                    HelperResponse::Error { code, .. } if code == "permission_denied"
+                );
+                serde_json::to_writer(&mut out, &response)?;
+                out.write_all(b"\n")?;
+                out.flush()?;
+                if refused {
+                    // A request without the token ends the helper session.
+                    std::process::exit(77);
+                }
+                continue;
+            }
         };
         serde_json::to_writer(&mut out, &response)?;
         out.write_all(b"\n")?;
         out.flush()?;
     }
-    let _ = token;
     Ok(())
 }
 

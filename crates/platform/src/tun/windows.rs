@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
@@ -52,17 +52,17 @@ use windows_sys::Win32::{
 use super::{BRIDGE_CORE, HELPER, TunRequest};
 use crate::PlatformError;
 
-const ROOT: &str = r"C:\Program Files\v2rayR\windows-tun";
-pub const RUNTIME: &str = r"C:\Program Files\v2rayR\windows-tun\run";
-const MANIFEST: &str = r"C:\Program Files\v2rayR\windows-tun\bundle-v2.sha256";
-const DLL: &str = r"C:\Program Files\v2rayR\windows-tun\wintun.dll";
+const ROOT: &str = r"C:\Program Files\Singport\windows-tun";
+pub const RUNTIME: &str = r"C:\Program Files\Singport\windows-tun\run";
+const MANIFEST: &str = r"C:\Program Files\Singport\windows-tun\bundle-v2.sha256";
+const DLL: &str = r"C:\Program Files\Singport\windows-tun\wintun.dll";
 const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 fn pipe_name(nonce: &str) -> String {
-    format!(r"\\.\pipe\v2rayr-tun-{nonce}")
+    format!(r"\\.\pipe\singport-tun-{nonce}")
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
@@ -80,12 +80,158 @@ fn regular(path: &str, directory: bool) -> bool {
 }
 
 pub fn provisioned() -> bool {
-    [r"C:\Program Files", r"C:\Program Files\v2rayR", ROOT]
+    [r"C:\Program Files", r"C:\Program Files\Singport", ROOT]
         .iter()
         .all(|path| regular(path, true))
         && [HELPER, BRIDGE_CORE, DLL, MANIFEST]
             .iter()
             .all(|path| regular(path, false))
+}
+
+fn manifest_hashes(manifest: &str) -> io::Result<Vec<(String, String)>> {
+    let mut lines = manifest.lines();
+    if lines.next() != Some(concat!("singport-helper ", env!("CARGO_PKG_VERSION"))) {
+        return Err(invalid("TUN 组件版本与当前程序不一致"));
+    }
+    let mut result = Vec::new();
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let Some((hash, name)) = line.split_once(' ') else {
+            return Err(invalid("TUN 组件清单格式无效"));
+        };
+        let name = name.strip_prefix([' ', '*']).unwrap_or(name);
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(invalid("TUN 组件清单的哈希无效"));
+        }
+        result.push((name.to_owned(), hash.to_owned()));
+    }
+    const EXPECTED: [&str; 3] = ["singport-helper.exe", "sing-box.exe", "wintun.dll"];
+    if result.len() != EXPECTED.len()
+        || EXPECTED.iter().any(|name| {
+            !result
+                .iter()
+                .any(|(found, _)| found.eq_ignore_ascii_case(name))
+        })
+    {
+        return Err(invalid("TUN 组件清单不完整"));
+    }
+    Ok(result)
+}
+
+fn file_sha256(path: &std::path::Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Check that a portable `windows-tun` folder is byte-for-byte the bundle this
+/// program was built with. Returns the manifest payload hashes.
+fn verify_portable_bundle(
+    bundle: &std::path::Path,
+    expected_manifest: &str,
+) -> io::Result<Vec<(String, String)>> {
+    if expected_manifest.trim().is_empty() {
+        return Err(invalid("此构建未包含 TUN 组件，请使用完整安装包"));
+    }
+    let manifest = std::fs::read_to_string(bundle.join("bundle-v2.sha256"))?;
+    if manifest.trim_end() != expected_manifest.trim_end() {
+        return Err(invalid("免安装包里的 TUN 组件与当前程序版本不匹配"));
+    }
+    let hashes = manifest_hashes(&manifest)?;
+    for (name, expected) in &hashes {
+        let path = bundle.join(name);
+        if !path.is_file() || &file_sha256(&path)? != expected {
+            return Err(invalid(&format!("TUN 组件校验失败：{name}")));
+        }
+    }
+    for name in ["Wintun-LICENSE.txt", "bundle-v2.sha256"] {
+        if !bundle.join(name).is_file() {
+            return Err(invalid(&format!("TUN 组件缺少文件：{name}")));
+        }
+    }
+    Ok(hashes)
+}
+
+fn deploy_script(bundle: &std::path::Path, hashes: &[(String, String)]) -> String {
+    let quote = |path: &std::path::Path| path.display().to_string().replace('\'', "''");
+    let source = quote(bundle);
+    let mut script = String::from(
+        "$ErrorActionPreference='Stop'\n         $dest='C:\\Program Files\\Singport'\n         $tun=Join-Path $dest 'windows-tun'\n         New-Item -ItemType Directory -Force -Path $tun | Out-Null\n",
+    );
+    for name in [
+        "singport-helper.exe",
+        "sing-box.exe",
+        "wintun.dll",
+        "bundle-v2.sha256",
+        "Wintun-LICENSE.txt",
+    ] {
+        script.push_str(&format!(
+            "Copy-Item -LiteralPath '{source}\\{name}' -Destination (Join-Path $tun '{name}') -Force\n"
+        ));
+    }
+    for (name, hash) in hashes {
+        script.push_str(&format!(
+            "if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $tun '{name}')).Hash -ne '{hash}') {{ Remove-Item -LiteralPath (Join-Path $tun '{name}') -Force -ErrorAction SilentlyContinue; exit 2 }}\n"
+        ));
+    }
+    script.push_str(
+        "$ic = Join-Path $env:SystemRoot 'System32\\icacls.exe'\n         & $ic $dest /setowner '*S-1-5-32-544' | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 3 }}\n         & $ic $dest /inheritance:r '/grant:r' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 3 }}\n         & $ic $tun /reset /T | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 3 }}\n         & $ic $tun /setowner '*S-1-5-32-544' /T | Out-Null; if ($LASTEXITCODE -ne 0) {{ exit 3 }}\n         & (Join-Path $tun 'singport-helper.exe') tun-verify-install-v2 | Out-Null\n         if ($LASTEXITCODE -ne 0) {{ exit 4 }}\n         exit 0\n",
+    );
+    script
+}
+
+/// Install the TUN helper bundle shipped next to a portable executable into the
+/// protected default directory. The user approves one UAC prompt; the elevated
+/// script re-checks every payload hash before continuing.
+pub fn deploy_portable_bundle(
+    bundle: &std::path::Path,
+    expected_manifest: &str,
+) -> Result<(), PlatformError> {
+    let result = (|| -> io::Result<()> {
+        let hashes = verify_portable_bundle(bundle, expected_manifest)?;
+        let script = deploy_script(bundle, &hashes);
+        let encoded = {
+            use base64::Engine;
+            use base64::engine::general_purpose::STANDARD;
+            let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            STANDARD.encode(utf16)
+        };
+        let arguments = format!(
+            "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        );
+        let process = shell_execute(
+            std::path::Path::new(POWERSHELL),
+            &arguments,
+            std::path::Path::new(r"C:\Windows\System32"),
+        )
+        .map_err(|error| {
+            if error.raw_os_error() == Some(1223) {
+                invalid("已取消 TUN 组件的管理员授权")
+            } else {
+                error
+            }
+        })?;
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 120_000) } != WAIT_OBJECT_0 {
+            return Err(io::Error::other("部署 TUN 组件超时"));
+        }
+        let mut exit = 1;
+        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if exit != 0 {
+            return Err(io::Error::other(format!(
+                "部署 TUN 组件失败（管理员脚本退出码 {exit}）"
+            )));
+        }
+        validate_install()?;
+        Ok(())
+    })();
+    result.map_err(|error| PlatformError::InvalidState(error.to_string()))
 }
 
 fn ps(script: &str) -> bool {
@@ -144,7 +290,7 @@ pub fn lock_runtime() -> io::Result<crate::InstanceGuard> {
     }
     validate_install()?;
     set_runtime_owner()?;
-    let lock = std::path::Path::new(RUNTIME).join("v2rayr-tun-bridge.lock");
+    let lock = std::path::Path::new(RUNTIME).join("singport-tun-bridge.lock");
     match std::fs::symlink_metadata(&lock) {
         Ok(metadata) if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 => {
             return Err(invalid("Windows TUN lock is not a regular file"));
@@ -194,7 +340,7 @@ pub fn interface_ready() -> bool {
     ps(r#"
 $ErrorActionPreference = 'Stop'
 foreach ($pair in @(@('172.30.254.1','198.51.100.20'), @('fd5b:67f3:2a9c::1','2001:db8::20'))) {
-  $i = Get-NetIPAddress -InterfaceAlias 'v2rayr-tun0' -IPAddress $pair[0]
+  $i = Get-NetIPAddress -InterfaceAlias 'singport-tun0' -IPAddress $pair[0]
   $r = Find-NetRoute -RemoteIPAddress $pair[1] | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' }
   if (!$r -or $r.InterfaceIndex -ne $i.InterfaceIndex) { exit 1 }
 }
@@ -207,7 +353,7 @@ pub fn network_cleared() -> bool {
 $ErrorActionPreference = 'Stop'
 $i = @(Get-NetIPAddress | Where-Object { $_.IPAddress -in @('172.30.254.1','fd5b:67f3:2a9c::1') })
 if ($i.Count) { exit 1 }
-$a = @(Get-NetIPInterface | Where-Object { $_.InterfaceAlias -eq 'v2rayr-tun0' })
+$a = @(Get-NetIPInterface | Where-Object { $_.InterfaceAlias -eq 'singport-tun0' })
 if ($a.Count) {
   $r = @(Get-NetRoute | Where-Object { $_.InterfaceIndex -in $a.InterfaceIndex })
   if ($r.Count) { exit 1 }
@@ -222,7 +368,7 @@ fn clear_owned_adapter() -> bool {
     ps(r#"
 $ErrorActionPreference = 'Stop'
 $a = @(Get-NetAdapter -IncludeHidden | Where-Object {
-  $_.Name -eq 'v2rayr-tun0' -and [guid]$_.InterfaceGuid -eq [guid]'86384023-0cb4-0b76-aec1-6829986218d7'
+  $_.Name -eq 'singport-tun0' -and [guid]$_.InterfaceGuid -eq [guid]'86384023-0cb4-0b76-aec1-6829986218d7'
 })
 if ($a.Count -ne 1) { exit 1 }
 $idx = $a[0].ifIndex
@@ -333,8 +479,24 @@ pub async fn recover_pending() -> Result<(), PlatformError> {
         Ok(())
     })
     .await
-    .map_err(io::Error::other)??;
+    .map_err(io::Error::other)?
+    .map_err(|error| elevation_error(error, true))?;
     Ok(())
+}
+
+fn elevation_error(error: io::Error, recovering: bool) -> PlatformError {
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_CANCELLED as i32) {
+        let message = if recovering {
+            "已取消 Windows TUN 恢复授权，请重试恢复网络"
+        } else {
+            "已取消 Windows TUN 管理员授权"
+        };
+        PlatformError::PermissionDenied(message.into())
+    } else if recovering {
+        PlatformError::Io(error)
+    } else {
+        PlatformError::PermissionDenied(format!("无法启动 Windows TUN helper：{error}"))
+    }
 }
 
 fn shell_execute(
@@ -389,13 +551,7 @@ impl Lease {
         let process = tokio::task::spawn_blocking(move || elevate(&nonce))
             .await
             .map_err(io::Error::other)?
-            .map_err(|error| {
-                PlatformError::PermissionDenied(if error.raw_os_error() == Some(1223) {
-                    "已取消 Windows TUN 管理员授权".into()
-                } else {
-                    format!("无法启动 Windows TUN helper：{error}")
-                })
-            })?;
+            .map_err(|error| elevation_error(error, false))?;
         Ok(Self {
             pipe: Some(pipe),
             process,
@@ -417,12 +573,43 @@ impl Lease {
         }
         let mut frame = serde_json::to_vec(request).map_err(io::Error::other)?;
         frame.push(b'\n');
-        tokio::time::timeout(Duration::from_secs(5), pipe.write_all(&frame))
-            .await
-            .map_err(|_| invalid("Windows TUN request timed out"))??;
-        let mut reader = BufReader::new(pipe);
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (read_half, mut write_half) = tokio::io::split(pipe);
+        let mut reader = BufReader::new(read_half);
         let mut ready = String::new();
-        use tokio::io::AsyncReadExt;
+        let written =
+            tokio::time::timeout(Duration::from_secs(5), write_half.write_all(&frame)).await;
+        match written {
+            Err(_) => return Err(invalid("Windows TUN request timed out").into()),
+            Ok(Err(error)) => {
+                // The helper may have closed the pipe after reporting a startup
+                // failure; read whatever it wrote before reporting the error.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    (&mut reader).take(2048).read_line(&mut ready),
+                )
+                .await;
+                let detail = ready.trim();
+                if !detail.is_empty() {
+                    return Err(invalid(detail).into());
+                }
+                let exit = if self.exited() {
+                    let mut code = 0u32;
+                    if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } != 0 {
+                        format!("（退出码 {code}）")
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                return Err(invalid(&format!(
+                    "Windows TUN helper 在就绪前关闭了管道{exit}：{error}"
+                ))
+                .into());
+            }
+            Ok(Ok(())) => {}
+        }
         tokio::time::timeout(
             Duration::from_secs(30),
             (&mut reader).take(2048).read_line(&mut ready),
@@ -518,9 +705,47 @@ pub fn request_core_stop(child: &Child) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancelled_uac_is_distinct_from_a_failed_recovery() {
+        for recovering in [false, true] {
+            let error = elevation_error(io::Error::from_raw_os_error(1223), recovering);
+            assert!(
+                matches!(&error, PlatformError::PermissionDenied(s) if s.contains("已取消") && s.contains("恢复") == recovering)
+            );
+        }
+        assert!(matches!(
+            elevation_error(io::Error::from_raw_os_error(2), true),
+            PlatformError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn portable_bundle_is_verified_against_the_compiled_manifest() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = format!("singport-helper {}\n", env!("CARGO_PKG_VERSION"));
+        for name in ["singport-helper.exe", "sing-box.exe", "wintun.dll"] {
+            let bytes = name.as_bytes();
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+            let hash = format!("{:x}", Sha256::digest(bytes));
+            manifest.push_str(&format!("{hash} *{name}\n"));
+        }
+        std::fs::write(dir.path().join("bundle-v2.sha256"), &manifest).unwrap();
+        std::fs::write(dir.path().join("Wintun-LICENSE.txt"), b"license").unwrap();
+        let hashes = verify_portable_bundle(dir.path(), &manifest).expect("valid bundle");
+        assert_eq!(hashes.len(), 3);
+        assert!(verify_portable_bundle(dir.path(), "other manifest").is_err());
+        std::fs::write(dir.path().join("wintun.dll"), b"tampered").unwrap();
+        assert!(verify_portable_bundle(dir.path(), &manifest).is_err());
+        std::fs::write(dir.path().join("wintun.dll"), b"wintun.dll").unwrap();
+        let wrong_version = manifest.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
+        std::fs::write(dir.path().join("bundle-v2.sha256"), &wrong_version).unwrap();
+        assert!(verify_portable_bundle(dir.path(), &wrong_version).is_err());
+    }
+
     #[tokio::test]
     async fn pipe_replies_while_lease_read_is_pending() {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let mut server = server(&nonce).unwrap();
         let client = open_client(&nonce).unwrap();

@@ -3,7 +3,7 @@
 //! One probe lives for the whole session and is polled every second, so it
 //! keeps a single loopback HTTP client (one kept-alive connection) and decodes
 //! only the fields it needs instead of materialising the whole JSON document.
-use std::{collections::HashMap, fmt, time::Duration};
+use std::{fmt, time::Duration};
 
 use serde::{Deserialize, Deserializer, de};
 
@@ -16,40 +16,15 @@ pub struct Counters {
     pub connections: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    /// sing-box / mihomo `GET /connections`.
-    Clash,
-    /// Xray `metrics.listen` expvar endpoint, `GET /debug/vars`.
-    XrayMetrics,
-}
-
 #[derive(Debug)]
 pub struct TrafficProbe {
     http: reqwest::Client,
     url: String,
     secret: String,
-    source: Source,
 }
 
 impl TrafficProbe {
     pub fn clash(port: u16, secret: impl Into<String>) -> Self {
-        Self::new(
-            format!("http://127.0.0.1:{port}/connections"),
-            secret.into(),
-            Source::Clash,
-        )
-    }
-
-    pub fn xray(port: u16) -> Self {
-        Self::new(
-            format!("http://127.0.0.1:{port}/debug/vars"),
-            String::new(),
-            Source::XrayMetrics,
-        )
-    }
-
-    fn new(url: String, secret: String, source: Source) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .no_proxy()
@@ -57,9 +32,8 @@ impl TrafficProbe {
                 .pool_max_idle_per_host(1)
                 .build()
                 .expect("valid loopback HTTP client"),
-            url,
-            secret,
-            source,
+            url: format!("http://127.0.0.1:{port}/connections"),
+            secret: secret.into(),
         }
     }
 
@@ -76,10 +50,7 @@ impl TrafficProbe {
             .bytes()
             .await
             .map_err(|error| EngineError::ControlApi(error.to_string()))?;
-        match self.source {
-            Source::Clash => parse_clash(&body),
-            Source::XrayMetrics => parse_xray_metrics(&body),
-        }
+        parse_clash(&body)
     }
 }
 
@@ -132,48 +103,6 @@ fn parse_clash(body: &[u8]) -> Result<Counters, EngineError> {
     })
 }
 
-#[derive(Deserialize)]
-struct XrayVars {
-    #[serde(default)]
-    stats: XrayStats,
-}
-
-#[derive(Default, Deserialize)]
-struct XrayStats {
-    #[serde(default)]
-    inbound: HashMap<String, XrayLink>,
-}
-
-#[derive(Deserialize)]
-struct XrayLink {
-    #[serde(default)]
-    uplink: u64,
-    #[serde(default)]
-    downlink: u64,
-}
-
-/// Inbounds that carry user traffic; the metrics listener itself is excluded.
-const XRAY_USER_INBOUNDS: [&str; 5] = [
-    "socks-in",
-    "http-in",
-    "lan-socks",
-    "lan-http",
-    "dokodemo-in",
-];
-
-fn parse_xray_metrics(body: &[u8]) -> Result<Counters, EngineError> {
-    let parsed: XrayVars = serde_json::from_slice(body)
-        .map_err(|error| EngineError::ControlApi(format!("Xray metrics: {error}")))?;
-    let mut counters = Counters::default();
-    for (tag, link) in &parsed.stats.inbound {
-        if XRAY_USER_INBOUNDS.contains(&tag.as_str()) {
-            counters.up = counters.up.saturating_add(link.uplink);
-            counters.down = counters.down.saturating_add(link.downlink);
-        }
-    }
-    Ok(counters)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,20 +127,5 @@ mod tests {
     #[test]
     fn clash_requires_totals() {
         assert!(parse_clash(br#"{"connections":[]}"#).is_err());
-    }
-
-    #[test]
-    fn xray_metrics_sum_user_inbounds_only() {
-        let body = br#"{"cmdline":["xray"],"memstats":{"Alloc":1,"BySize":[{"Size":0}]},
-            "stats":{"inbound":{"socks-in":{"downlink":945,"uplink":88},"http-in":{"downlink":5,"uplink":2},
-            "api":{"downlink":999,"uplink":999}},"outbound":{"proxy":{"downlink":1,"uplink":1}},"user":{}}}"#;
-        let counters = parse_xray_metrics(body).expect("parse");
-        assert_eq!((counters.down, counters.up), (950, 90));
-    }
-
-    #[test]
-    fn xray_metrics_without_stats_reads_zero() {
-        let counters = parse_xray_metrics(br#"{"memstats":{}}"#).expect("parse");
-        assert_eq!((counters.down, counters.up), (0, 0));
     }
 }

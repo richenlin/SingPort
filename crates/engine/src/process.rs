@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use singport_domain::CoreKind;
 use tokio::net::TcpStream;
-use v2rayr_domain::CoreKind;
 
 use crate::{EngineError, logs};
 
@@ -97,7 +97,7 @@ impl KernelProcess {
         for (key, value) in &spec.env {
             command.env(key, value);
         }
-        // Xray and sing-box are console programs. A GUI parent otherwise gets a
+        // sing-box is a console program. A GUI parent otherwise gets a
         // console that stays open for the whole session; closing it kills the core.
         #[cfg(windows)]
         hide_console(&mut command);
@@ -224,6 +224,20 @@ impl KernelProcess {
         }
         let guarded = self.guarded;
         drop(self.child.as_mut().expect("child").stdin.take());
+        // A hidden unguarded Windows console has neither a lease nor SIGTERM.
+        // Nothing asks it to exit during the grace period, so waiting only
+        // delays releasing the listener during rollback.
+        #[cfg(windows)]
+        if !guarded {
+            let child = self.child.as_mut().expect("child");
+            if let Err(error) = child.kill()
+                && child.try_wait()?.is_none()
+            {
+                return Err(error.into());
+            }
+            child.wait()?;
+            return Ok(());
+        }
         #[cfg(unix)]
         if !guarded {
             let _ = Command::new("/bin/kill")
@@ -374,11 +388,11 @@ mod tests {
     #[test]
     fn oversized_logs_rotate_before_launch() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let log = dir.path().join("xray.log");
+        let log = dir.path().join("kernel.log");
         std::fs::write(&log, vec![b'x'; LOG_ROTATE_BYTES as usize + 1]).expect("write");
         rotate_log(&log);
         assert!(!log.exists());
-        assert!(dir.path().join("xray.log.1").exists());
+        assert!(dir.path().join("kernel.log.1").exists());
 
         std::fs::write(&log, b"small").expect("write");
         rotate_log(&log);
@@ -396,7 +410,7 @@ mod tests {
         );
         let error = KernelProcess::launch(&spec).await.expect_err("must fail");
         assert!(matches!(error, EngineError::Spawn { .. }));
-        assert_eq!(error.code(), v2rayr_domain::ErrorCode::CoreFailed);
+        assert_eq!(error.code(), singport_domain::ErrorCode::CoreFailed);
     }
 
     #[cfg(unix)]
@@ -455,13 +469,13 @@ public class ConsoleWindow {
 }
 "@
 $handle = [ConsoleWindow]::GetConsoleWindow()
-Set-Content -Path $env:V2RAYR_CONSOLE_HWND -Value $handle.ToInt64() -NoNewline
+Set-Content -Path $env:SINGPORT_CONSOLE_HWND -Value $handle.ToInt64() -NoNewline
 Start-Sleep -Seconds 30
 "#,
         )
         .expect("script");
         let spec = LaunchSpec::new(
-            CoreKind::Xray,
+            CoreKind::SingBox,
             "powershell.exe",
             vec![
                 "-NoProfile".into(),
@@ -472,7 +486,7 @@ Start-Sleep -Seconds 30
             ],
             dir.path().join("powershell.log"),
         )
-        .with_env("V2RAYR_CONSOLE_HWND", marker.display().to_string());
+        .with_env("SINGPORT_CONSOLE_HWND", marker.display().to_string());
         let mut process = KernelProcess::launch(&spec).await.expect("launch");
         let deadline = Instant::now() + Duration::from_secs(15);
         let hwnd = loop {
@@ -485,10 +499,14 @@ Start-Sleep -Seconds 30
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        process
-            .stop(Duration::from_millis(200))
-            .await
-            .expect("stop");
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            process.stop(Duration::from_secs(10)),
+        )
+        .await
+        .expect("unguarded Windows child waited for an unsignalled exit")
+        .expect("stop");
+        assert!(!process.is_alive());
         assert_eq!(hwnd, "0", "kernel spawn allocated console hwnd {hwnd}");
     }
 }

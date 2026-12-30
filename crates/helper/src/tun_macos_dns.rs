@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 const SCUTIL: &str = "/usr/sbin/scutil";
-use v2rayr_platform::tun::MAC_DNS_ADDRESS as SERVER;
-const KEY: &str = "State:/Network/Service/com.v2rayr.tun/DNS";
+use singport_platform::tun::MAC_DNS_ADDRESS as SERVER;
+const KEY: &str = "State:/Network/Service/app.singport.tun/DNS";
 
 pub(super) struct Lease(Child);
 

@@ -1,6 +1,6 @@
 //! Launch at login.
 //!
-//! macOS: a user LaunchAgent (`~/Library/LaunchAgents/com.v2rayr.app.plist`) —
+//! macOS: a user LaunchAgent (`~/Library/LaunchAgents/app.singport.app.plist`) —
 //! no admin rights, removable by deleting one file, and it inherits the app's
 //! sandbox-free environment. Linux uses an XDG desktop entry; Windows uses
 //! the per-user Run registry key.
@@ -14,7 +14,7 @@ pub trait Autostart: Send + Sync {
     fn set_enabled(&self, enabled: bool, program: &Path) -> Result<(), PlatformError>;
 }
 
-const LABEL: &str = "com.v2rayr.app";
+const LABEL: &str = "app.singport.app";
 
 #[derive(Debug, Clone)]
 pub struct LaunchAgentAutostart {
@@ -114,13 +114,13 @@ mod tests {
         autostart
             .set_enabled(
                 true,
-                Path::new("/Applications/v2rayR.app/Contents/MacOS/v2rayR"),
+                Path::new("/Applications/Singport.app/Contents/MacOS/Singport"),
             )
             .expect("enable");
         assert!(autostart.is_enabled());
         let body = std::fs::read_to_string(autostart.path()).expect("read");
-        assert!(body.contains("<string>com.v2rayr.app</string>"));
-        assert!(body.contains("/Applications/v2rayR.app/Contents/MacOS/v2rayR"));
+        assert!(body.contains("<string>app.singport.app</string>"));
+        assert!(body.contains("/Applications/Singport.app/Contents/MacOS/Singport"));
         assert!(body.contains("<string>--background</string>"));
         autostart
             .set_enabled(false, Path::new("/x"))
@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn desktop_entry_quotes_paths_and_can_be_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("autostart/v2rayr.desktop");
+        let path = dir.path().join("autostart/singport.desktop");
         let backend = DesktopEntryAutostart::new(path.clone());
         backend
             .set_enabled(true, Path::new("/opt/My App/100%$x"))
@@ -163,7 +163,7 @@ pub fn set_login_start(enabled: bool, program: &Path) -> Result<(), PlatformErro
             .filter(|path| path.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .ok_or_else(|| PlatformError::InvalidState("未找到用户配置目录".into()))?;
-        DesktopEntryAutostart::new(config.join("autostart/v2rayr.desktop"))
+        DesktopEntryAutostart::new(config.join("autostart/singport.desktop"))
             .set_enabled(enabled, program)
     }
     #[cfg(windows)]
@@ -227,7 +227,7 @@ impl Autostart for DesktopEntryAutostart {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         write!(
             temp,
-            "[Desktop Entry]\nType=Application\nName=v2rayR\nExec=\"{exec}\" --background\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=Singport\nExec=\"{exec}\" --background\nTerminal=false\n"
         )?;
         temp.as_file().sync_all()?;
         temp.persist(&self.path).map_err(|failure| failure.error)?;
@@ -243,7 +243,7 @@ mod windows {
 
     pub(super) fn set_enabled(enabled: bool, program: &Path) -> Result<(), PlatformError> {
         let command = |args: &[&str]| std::process::Command::new("reg.exe").args(args).output();
-        let name = "v2rayR";
+        let name = "Singport";
         let queried = command(&["query", KEY, "/v", name])?;
         if !enabled && !queried.status.success() {
             // Missing value is an idempotent disable; inability to read the

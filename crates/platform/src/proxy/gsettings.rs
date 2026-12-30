@@ -34,17 +34,20 @@ pub(super) struct GSettings {
     desktop_supported: bool,
 }
 
+/// Whether the session runs on a desktop whose proxy store is GSettings.
+pub(super) fn desktop_supported() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .split(':')
+        .any(|name| matches!(name, "gnome" | "ubuntu"))
+}
+
 impl GSettings {
     pub(super) fn new(runner: Arc<dyn CommandRunner>) -> Self {
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let desktop_supported = desktop
-            .split(':')
-            .any(|name| matches!(name, "gnome" | "ubuntu"));
         Self {
             runner,
-            desktop_supported,
+            desktop_supported: desktop_supported(),
         }
     }
 
@@ -243,7 +246,7 @@ mod tests {
     #[ignore = "requires an isolated writable GNOME GSettings session"]
     fn real_gsettings_round_trip() {
         assert_eq!(
-            std::env::var("V2RAYR_TEST_GSETTINGS").as_deref(),
+            std::env::var("SINGPORT_TEST_GSETTINGS").as_deref(),
             Ok("1"),
             "use an isolated dconf configuration"
         );

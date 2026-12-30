@@ -33,7 +33,7 @@ impl InstanceGuard {
 
 /// Try to become the one instance.
 ///
-/// `lock` is normally `runtime_dir/v2rayr.lock`. A directory that does not
+/// `lock` is normally `runtime_dir/singport.lock`. A directory that does not
 /// exist yet is created, because the first start on a fresh machine has no
 /// runtime directory.
 pub fn acquire(lock: &Path) -> Result<InstanceOutcome, PlatformError> {
@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn a_second_acquire_sees_the_first_process() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let lock = dir.path().join("v2rayr.lock");
+        let lock = dir.path().join("singport.lock");
         let guard = match acquire(&lock).expect("first acquire") {
             InstanceOutcome::Primary(guard) => guard,
             InstanceOutcome::AlreadyRunning(pid) => panic!("unexpected foreign lock {pid}"),
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn a_stale_lock_is_taken_over() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let lock = dir.path().join("v2rayr.lock");
+        let lock = dir.path().join("singport.lock");
         // pid 1 exists but is not us; use an impossible pid so the file is stale.
         fs::write(&lock, "4294967290\n").expect("write");
         assert!(matches!(

@@ -1,15 +1,14 @@
 //! Subscription downloading and preview.
 //!
-//! Sniffing happens in `v2rayr-domain`; this module owns the HTTP part — timeout,
+//! Sniffing happens in `singport-domain`; this module owns the HTTP part — timeout,
 //! user agent, redirects, quota headers — and the decision of *when* a format is
-//! understood well enough to import. Clash YAML is detected but refused: without
-//! a YAML parser in the dependency tree, a half-parsed import would corrupt
-//! node credentials, so it is reported as unsupported instead.
+//! understood well enough to import. Clash YAML and sing-box JSON are parsed by
+//! the domain crate's importers; lines that fail to parse are reported per line.
 
 use std::time::Duration;
 
 use serde_json::Value;
-use v2rayr_domain::{
+use singport_domain::{
     ImportPreview, Payload, Secret, SsMethod, SubscriptionFormat, SubscriptionUserInfo,
     parse_share_links, sniff_subscription,
 };
@@ -115,7 +114,18 @@ impl Fetcher {
         if error.is_timeout() {
             EngineError::Timeout(self.timeout)
         } else {
-            EngineError::Network(error.to_string())
+            // reqwest's Display embeds the full URL, including userinfo and
+            // query tokens. Keep only the host: errors end up in logs, the
+            // database and the UI (§12 redaction).
+            let host = error
+                .url()
+                .and_then(|url| url.host_str())
+                .map(str::to_owned);
+            let reason = error.without_url().to_string();
+            EngineError::Network(match host {
+                Some(host) => format!("{reason}（{host}）"),
+                None => reason,
+            })
         }
     }
 }
@@ -135,7 +145,7 @@ pub fn preview_from_body(body: &str) -> Result<(SubscriptionFormat, ImportPrevie
             ..ImportPreview::default()
         },
         Payload::Clash { yaml } => {
-            let imported = v2rayr_domain::clash::parse_clash_config(yaml).map_err(|error| {
+            let imported = singport_domain::clash::parse_clash_config(yaml).map_err(|error| {
                 EngineError::UnsupportedPayload(format!(
                     "Clash 配置解析失败: {}",
                     error.code().as_str()
@@ -145,10 +155,10 @@ pub fn preview_from_body(body: &str) -> Result<(SubscriptionFormat, ImportPrevie
                 failures: imported
                     .skipped
                     .into_iter()
-                    .map(|reason| v2rayr_domain::LinkFailure {
+                    .map(|reason| singport_domain::LinkFailure {
                         source: "clash".to_owned(),
-                        error: v2rayr_domain::DomainError::new(
-                            v2rayr_domain::ErrorCode::UnsupportedProtocol,
+                        error: singport_domain::DomainError::new(
+                            singport_domain::ErrorCode::UnsupportedProtocol,
                         )
                         .with_detail(reason),
                     })
@@ -159,7 +169,7 @@ pub fn preview_from_body(body: &str) -> Result<(SubscriptionFormat, ImportPrevie
         }
         Payload::SingBox(value) => {
             let imported =
-                v2rayr_domain::singbox_import::parse_singbox_config(value).map_err(|error| {
+                singport_domain::singbox_import::parse_singbox_config(value).map_err(|error| {
                     EngineError::UnsupportedPayload(format!(
                         "sing-box 配置解析失败: {}",
                         error.code().as_str()
@@ -169,10 +179,10 @@ pub fn preview_from_body(body: &str) -> Result<(SubscriptionFormat, ImportPrevie
                 failures: imported
                     .skipped
                     .into_iter()
-                    .map(|reason| v2rayr_domain::LinkFailure {
+                    .map(|reason| singport_domain::LinkFailure {
                         source: "sing-box".to_owned(),
-                        error: v2rayr_domain::DomainError::new(
-                            v2rayr_domain::ErrorCode::UnsupportedProtocol,
+                        error: singport_domain::DomainError::new(
+                            singport_domain::ErrorCode::UnsupportedProtocol,
                         )
                         .with_detail(reason),
                     })
@@ -188,7 +198,7 @@ pub fn preview_from_body(body: &str) -> Result<(SubscriptionFormat, ImportPrevie
     Ok((sniffed.format, preview))
 }
 
-fn parse_sip008(value: &Value) -> Result<Vec<v2rayr_domain::Profile>, EngineError> {
+fn parse_sip008(value: &Value) -> Result<Vec<singport_domain::Profile>, EngineError> {
     let servers = value
         .get("servers")
         .and_then(Value::as_array)
@@ -226,11 +236,11 @@ fn parse_sip008(value: &Value) -> Result<Vec<v2rayr_domain::Profile>, EngineErro
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{address}:{port}"));
-        let profile = v2rayr_domain::Profile::new(
+        let profile = singport_domain::Profile::new(
             remark,
             address,
             port,
-            v2rayr_domain::Protocol::Shadowsocks {
+            singport_domain::Protocol::Shadowsocks {
                 method,
                 password: Secret::new(password),
             },
@@ -263,6 +273,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn network_errors_do_not_leak_url_credentials() {
+        // The server closes the connection before answering: reqwest reports
+        // "error sending request" with the full URL attached.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let fetcher = Fetcher::new("test", Duration::from_secs(5));
+        let url = format!("http://alice:secretpass@127.0.0.1:{port}/sub?token=supersecret");
+        let error = fetcher.fetch(&url).await.expect_err("connection closed");
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("supersecret"), "{text}");
+        assert!(!text.contains("secretpass"), "{text}");
+        assert!(!text.contains("alice"), "{text}");
+        assert!(text.contains("127.0.0.1"), "the host stays useful: {text}");
+    }
+
     async fn spawn_server(body: &'static str, headers: &'static str) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -285,7 +316,7 @@ mod tests {
     }
 
     fn fetcher() -> Fetcher {
-        Fetcher::new("v2rayR-test", Duration::from_secs(5))
+        Fetcher::new("Singport-test", Duration::from_secs(5))
     }
 
     #[tokio::test]
@@ -306,7 +337,7 @@ mod tests {
     async fn base64_payload_and_quota_header_are_understood() {
         let raw =
             "vless://11111111-1111-1111-1111-111111111111@a.example.com:443?security=tls#Tokyo\n";
-        let encoded = v2rayr_domain::base64::encode(raw.as_bytes());
+        let encoded = singport_domain::base64::encode(raw.as_bytes());
         let body: &'static str = Box::leak(encoded.into_boxed_str());
         let port = spawn_server(
             body,

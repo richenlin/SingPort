@@ -48,7 +48,7 @@ impl Ports {
     }
 
     /// Best-effort: which process listens on this port. Used by the UI to say
-    /// "port 10808 is used by another v2rayR instance" instead of a bare error.
+    /// "port 10808 is used by another Singport instance" instead of a bare error.
     pub fn holder(port: u16) -> Option<u32> {
         let output = std::process::Command::new("/usr/sbin/lsof")
             .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-t"])

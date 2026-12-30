@@ -1,6 +1,6 @@
-//! Where v2rayR keeps its files.
+//! Where Singport keeps its files.
 //!
-//! macOS convention (`~/Library/Application Support/v2rayR`), with an override
+//! macOS convention (`~/Library/Application Support/Singport`), with an override
 //! for tests and portable installs. Everything the app writes lives under one
 //! root so "reset data" is a single directory operation.
 
@@ -18,9 +18,9 @@ impl AppPaths {
         Self { root: root.into() }
     }
 
-    /// `V2RAYR_HOME` wins (tests, portable mode), then the platform default.
+    /// `SINGPORT_HOME` wins (tests, portable mode), then the platform default.
     pub fn discover() -> Result<Self, PlatformError> {
-        if let Ok(root) = std::env::var("V2RAYR_HOME") {
+        if let Ok(root) = std::env::var("SINGPORT_HOME") {
             return Ok(Self::new(root));
         }
         #[cfg(unix)]
@@ -28,12 +28,12 @@ impl AppPaths {
             .map(PathBuf::from)
             .ok_or(PlatformError::InvalidState("HOME is not set".to_owned()))?;
         #[cfg(target_os = "macos")]
-        let root = home.join("Library/Application Support/v2rayR");
+        let root = home.join("Library/Application Support/Singport");
         #[cfg(all(unix, not(target_os = "macos")))]
         let root = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"))
-            .join("v2rayR");
+            .join("Singport");
         #[cfg(windows)]
         let root = std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -44,8 +44,32 @@ impl AppPaths {
             .ok_or_else(|| {
                 PlatformError::InvalidState("APPDATA and USERPROFILE are not set".into())
             })?
-            .join("v2rayR");
-        Ok(Self::new(root))
+            .join("Singport");
+        Ok(Self::new(Self::migrate_legacy_root(root)))
+    }
+
+    /// The product was called v2rayR before 0.2.0, with its data in a sibling
+    /// directory. Move that directory over once, as a whole; the database file
+    /// kept the old name too. If the move fails (the old app is still running,
+    /// or the directory is not ours to move), keep using the old directory so
+    /// nothing the user had is lost.
+    fn migrate_legacy_root(root: PathBuf) -> PathBuf {
+        let legacy = root.with_file_name("v2rayR");
+        if root.exists() || !legacy.is_dir() {
+            return root;
+        }
+        if std::fs::rename(&legacy, &root).is_err() {
+            return legacy;
+        }
+        let data = root.join("data");
+        for suffix in ["", "-wal", "-shm"] {
+            let from = data.join(format!("v2rayr.db{suffix}"));
+            let to = data.join(format!("singport.db{suffix}"));
+            if from.exists() {
+                let _ = std::fs::rename(from, to);
+            }
+        }
+        root
     }
 
     pub fn ensure(&self) -> Result<(), PlatformError> {
@@ -86,7 +110,7 @@ impl AppPaths {
     }
 
     pub fn database(&self) -> PathBuf {
-        self.data_dir().join("v2rayr.db")
+        self.data_dir().join("singport.db")
     }
 
     pub fn settings(&self) -> PathBuf {
@@ -129,18 +153,48 @@ mod tests {
 
     #[test]
     fn paths_are_derived_from_the_root() {
-        let paths = AppPaths::new("/tmp/v2rayr-test");
+        let paths = AppPaths::new("/tmp/singport-test");
         assert_eq!(
             paths.database(),
-            Path::new("/tmp/v2rayr-test/data/v2rayr.db")
+            Path::new("/tmp/singport-test/data/singport.db")
         );
         assert_eq!(
             paths.settings(),
-            Path::new("/tmp/v2rayr-test/config/settings.json")
+            Path::new("/tmp/singport-test/config/settings.json")
         );
         assert_eq!(
             paths.core_config("sing-box"),
-            Path::new("/tmp/v2rayr-test/run/sing-box-config.json")
+            Path::new("/tmp/singport-test/run/sing-box-config.json")
+        );
+    }
+
+    #[test]
+    fn a_legacy_data_directory_is_moved_over_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("v2rayR");
+        std::fs::create_dir_all(legacy.join("data")).unwrap();
+        std::fs::write(legacy.join("data/v2rayr.db"), b"db").unwrap();
+        std::fs::write(legacy.join("data/v2rayr.db-wal"), b"wal").unwrap();
+        std::fs::write(legacy.join("config.json"), b"{}").unwrap();
+
+        let root = dir.path().join("Singport");
+        let migrated = AppPaths::migrate_legacy_root(root.clone());
+        assert_eq!(migrated, root);
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read(root.join("config.json")).unwrap(), b"{}");
+        assert_eq!(std::fs::read(root.join("data/singport.db")).unwrap(), b"db");
+        assert_eq!(
+            std::fs::read(root.join("data/singport.db-wal")).unwrap(),
+            b"wal"
+        );
+
+        // A second start finds the new directory and never looks at the old name.
+        std::fs::create_dir_all(&legacy).unwrap();
+        let again = AppPaths::migrate_legacy_root(root.clone());
+        assert_eq!(again, root);
+        assert!(
+            legacy.exists(),
+            "an old directory next to real data is left alone"
         );
     }
 

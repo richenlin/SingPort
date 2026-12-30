@@ -26,7 +26,7 @@ impl LatencyProbe {
         Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
-                .user_agent("v2rayR latency probe")
+                .user_agent("Singport latency probe")
                 .build()
                 .unwrap_or_default(),
         }
@@ -63,15 +63,28 @@ impl LatencyProbe {
 /// Verify HTTP through the newly started inbound. The explicit proxy and
 /// disabled redirects prevent fallback to environment proxies or another URL.
 pub async fn verify_inbound(port: u16, url: &str) -> Result<(), EngineError> {
-    verify_route(Some(port), url).await
+    verify_route(Some(port), url, None).await
+}
+
+/// One timed request through the probe inbound. The kernel routes everything
+/// entering that inbound to the node, so the number describes the node and not
+/// the route rules; any successful status counts, like the connect check.
+pub async fn probe_inbound(port: u16, url: &str, password: &str) -> Result<u32, EngineError> {
+    let started = Instant::now();
+    verify_route(Some(port), url, Some(password)).await?;
+    Ok(elapsed_ms(started))
 }
 
 /// Probe after TUN takeover without any explicit HTTP/environment proxy.
 pub async fn verify_tun_route(url: &str) -> Result<(), EngineError> {
-    verify_route(None, url).await
+    verify_route(None, url, None).await
 }
 
-async fn verify_route(port: Option<u16>, url: &str) -> Result<(), EngineError> {
+async fn verify_route(
+    port: Option<u16>,
+    url: &str,
+    password: Option<&str>,
+) -> Result<(), EngineError> {
     let network_error = |_: reqwest::Error| {
         EngineError::Network("经本地代理的连通性检查失败，请检查网络或更换节点".to_owned())
     };
@@ -82,14 +95,23 @@ async fn verify_route(port: Option<u16>, url: &str) -> Result<(), EngineError> {
     if let Some(port) = port {
         let proxy =
             reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(network_error)?;
-        client = client.proxy(proxy);
+        client = client.proxy(match password {
+            Some(password) => proxy.basic_auth("probe", password),
+            None => proxy,
+        });
     }
     let client = client.build().map_err(network_error)?;
     let status = client
         .get(url)
         .send()
         .await
-        .map_err(network_error)?
+        .map_err(|e| {
+            if e.is_timeout() {
+                EngineError::Timeout(Duration::from_secs(5))
+            } else {
+                network_error(e)
+            }
+        })?
         .status();
     if status.is_success() {
         Ok(())

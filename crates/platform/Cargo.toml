@@ -1,5 +1,5 @@
 [package]
-name = "v2rayr-platform"
+name = "singport-platform"
 description = "OS integration: system proxy takeover, autostart, port probing, app paths"
 version.workspace = true
 edition.workspace = true
@@ -16,7 +16,7 @@ chrono.workspace = true
 tempfile.workspace = true
 libc.workspace = true
 tokio.workspace = true
-v2rayr-domain = { path = "../domain" }
+singport-domain = { path = "../domain" }
 
 [target.'cfg(windows)'.dependencies]
 base64.workspace = true

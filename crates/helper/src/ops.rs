@@ -4,9 +4,9 @@
 //! fakes and the same code path is exercised on every OS.
 
 use serde_json::Value;
+use singport_platform::proxy::{ProxyTarget, SystemProxy, TakeoverSnapshot, default_bypass};
+use singport_platform::{Autostart, PlatformError};
 use thiserror::Error;
-use v2rayr_platform::proxy::{ProxyTarget, SystemProxy, TakeoverSnapshot, default_bypass};
-use v2rayr_platform::{Autostart, PlatformError};
 
 use crate::protocol::{HelperRequest, HelperResponse, ProxySpec};
 
@@ -51,7 +51,7 @@ fn run(
             Ok(HelperResponse::ok())
         }
         HelperRequest::ProxyClear { host, port } => {
-            proxy.clear(&v2rayr_platform::proxy::ProxyEndpoint::new(
+            proxy.clear(&singport_platform::proxy::ProxyEndpoint::new(
                 host.clone(),
                 *port,
             ))?;
@@ -115,8 +115,8 @@ pub fn snapshot_value(snapshot: &TakeoverSnapshot) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use singport_platform::proxy::{ProxyEndpoint, SystemProxyState};
     use std::sync::Mutex;
-    use v2rayr_platform::proxy::{ProxyEndpoint, SystemProxyState};
 
     #[derive(Default)]
     struct FakeProxy {

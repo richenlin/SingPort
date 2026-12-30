@@ -7,15 +7,36 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use v2rayr_platform::tun::{ADDRESS, ADDRESS_V6, BRIDGE_CORE, TunRequest};
+use singport_platform::tun::{ADDRESS, ADDRESS_V6, BRIDGE_CORE, TunRequest};
 #[cfg(target_os = "linux")]
-use v2rayr_platform::tun::{INTERFACE, ROUTE_TABLE, RULE_INDEX, ip_query};
+use singport_platform::tun::{INTERFACE, ROUTE_TABLE, RULE_INDEX, ip_query};
 #[cfg(unix)]
-use v2rayr_platform::tun::{network_cleared, trusted_executable};
+use singport_platform::tun::{network_cleared, trusted_executable};
 
 #[cfg(target_os = "macos")]
 #[path = "tun_macos_dns.rs"]
 mod macos_dns;
+
+/// Destinations the OS route layer keeps out of TUN: the node itself and the
+/// fixed infrastructure exceptions, plus the private ranges while the LAN
+/// switch is on. The tables come from the domain crate so the kernel emitter
+/// and the TUN bridge cannot drift apart.
+fn route_exclude_address(request: &TunRequest) -> Vec<String> {
+    let mut exclude = vec![format!("{}/32", request.upstream)];
+    exclude.extend(
+        singport_domain::FIXED_DIRECT_CIDRS
+            .iter()
+            .map(|cidr| (*cidr).to_owned()),
+    );
+    if request.lan_direct {
+        exclude.extend(
+            singport_domain::LAN_DIRECT_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_owned()),
+        );
+    }
+    exclude
+}
 
 pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
     let config = serde_json::json!({
@@ -26,17 +47,19 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
             "address": [ADDRESS, format!("{ADDRESS_V6}/126")],
             "mtu": 1500, "auto_route": true,
             "stack": "system",
-            "route_exclude_address": [format!("{}/32", request.upstream), "127.0.0.0/8",
-                "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-                "::1/128", "fe80::/10", "fc00::/7"]
+            "route_exclude_address": route_exclude_address(request)
         }],
         "outbounds": [{"type":"socks","tag":"bridge","server":"127.0.0.1","server_port":request.socks_port}],
         "route": {"rules":[
-            {"ip_cidr": [format!("{}/32", v2rayr_platform::tun::ADDRESS_V4), format!("{ADDRESS_V6}/128")], "action":"reject","method":"drop"},
+            {"ip_cidr": [format!("{}/32", singport_platform::tun::ADDRESS_V4), format!("{ADDRESS_V6}/128")], "action":"reject","method":"drop"},
             {"action":"sniff"},{"protocol":"dns","action":"hijack-dns"}],
             "final":"bridge"}
     });
     let mut config = config;
+    if let Some(password) = &request.bridge_password {
+        config["outbounds"][0]["username"] = serde_json::json!("tun");
+        config["outbounds"][0]["password"] = serde_json::json!(password);
+    }
     #[cfg(target_os = "macos")]
     {
         config["inbounds"][0]["stack"] = serde_json::json!("gvisor");
@@ -46,7 +69,7 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
             .insert(
                 0,
                 serde_json::json!({
-                    "ip_cidr": [format!("{}/32", v2rayr_platform::tun::MAC_DNS_ADDRESS)],
+                    "ip_cidr": [format!("{}/32", singport_platform::tun::MAC_DNS_ADDRESS)],
                     "port": 53,
                     "action": "hijack-dns"
                 }),
@@ -63,12 +86,12 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
     #[cfg(windows)]
     {
         let inbound = &mut config["inbounds"][0];
-        inbound["interface_name"] = serde_json::json!(v2rayr_platform::tun::INTERFACE);
+        inbound["interface_name"] = serde_json::json!(singport_platform::tun::INTERFACE);
         inbound["strict_route"] = serde_json::json!(true);
     }
     #[cfg(target_os = "macos")]
     if let Some(rules) = &request.rules {
-        use v2rayr_platform::tun::{TunRuleAction, TunRuleTarget};
+        use singport_platform::tun::{TunRuleAction, TunRuleTarget};
 
         // Re-evaluate rules per UDP destination, even on a shared source socket.
         config["inbounds"][0]["udp_mapping"] = serde_json::json!("address_and_port_dependent");
@@ -83,15 +106,12 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
         let route = config["route"]["rules"]
             .as_array_mut()
             .expect("fixed route rules");
-        route.extend(rules.iter().map(|rule| {
+        for rule in rules {
             let mut value = match rule.action {
                 TunRuleAction::Proxy => serde_json::json!({"action":"route","outbound":"bridge"}),
                 TunRuleAction::Direct => serde_json::json!({"action":"route","outbound":"direct"}),
                 TunRuleAction::Block => serde_json::json!({"action":"reject"}),
             };
-            if !rule.applications.is_empty() {
-                value["process_path"] = serde_json::json!(rule.applications);
-            }
             match &rule.target {
                 TunRuleTarget::Any => {}
                 TunRuleTarget::Domain(target) => value["domain"] = serde_json::json!([target]),
@@ -100,8 +120,23 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
                 }
                 TunRuleTarget::IpCidr(target) => value["ip_cidr"] = serde_json::json!([target]),
             }
-            value
-        }));
+            // Different fields in one sing-box rule are AND-ed; path and name
+            // matchers are alternatives ("or"), so each field needs its own rule.
+            for (field, values) in [
+                ("process_name", &rule.process_names),
+                ("process_path", &rule.applications),
+            ] {
+                if values.is_empty() {
+                    continue;
+                }
+                let mut variant = value.clone();
+                variant[field] = serde_json::json!(values);
+                route.push(variant);
+            }
+            if rule.applications.is_empty() && rule.process_names.is_empty() {
+                route.push(value);
+            }
+        }
     }
     config
 }
@@ -111,7 +146,7 @@ struct Bridge(Child);
 impl Bridge {
     fn spawn(mut command: Command) -> anyhow::Result<Self> {
         #[cfg(windows)]
-        v2rayr_platform::tun::windows::prepare_core(&mut command)?;
+        singport_platform::tun::windows::prepare_core(&mut command)?;
         Ok(Self(command.spawn()?))
     }
 }
@@ -125,7 +160,7 @@ impl Bridge {
                 unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
             }
             #[cfg(windows)]
-            v2rayr_platform::tun::windows::request_core_stop(&self.0);
+            singport_platform::tun::windows::request_core_stop(&self.0);
             let deadline = Instant::now() + Duration::from_secs(4);
             while self.0.try_wait()?.is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(30));
@@ -152,7 +187,7 @@ pub fn serve() -> anyhow::Result<()> {
         bail!("TUN helper must be invoked by the administrator's sudo policy");
     }
     #[cfg(target_os = "macos")]
-    v2rayr_platform::tun::validate_apple_install()?;
+    singport_platform::tun::validate_apple_install()?;
     serve_io(std::io::stdin(), &mut std::io::stdout())
 }
 
@@ -182,7 +217,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> Write for BlockingPipe<T> {
 
 #[cfg(windows)]
 pub fn serve_windows(nonce: &str, caller: u32) -> anyhow::Result<()> {
-    use v2rayr_platform::tun::windows;
+    use singport_platform::tun::windows;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_io()
@@ -194,12 +229,19 @@ pub fn serve_windows(nonce: &str, caller: u32) -> anyhow::Result<()> {
     let (reader, writer) = tokio::io::split(pipe);
     let reader = BlockingPipe(runtime.handle().clone(), reader);
     let mut writer = BlockingPipe(runtime.handle().clone(), writer);
+    let mut stage = "lock";
     let result = (|| {
         let _lock = windows::lock_runtime()?;
+        stage = "restore";
         windows::restore_network()?;
+        stage = "guard";
         windows::guard_core_lifetime()?;
+        stage = "bridge";
         let bridge = serve_io(reader, &mut writer);
         // serve_io drops the core before returning, including startup errors.
+        if bridge.is_ok() {
+            stage = "recovery";
+        }
         let recovery = windows::restore_network();
         if let Err(error) = recovery {
             bail!("Windows TUN network recovery failed: {error}; bridge result: {bridge:?}");
@@ -212,6 +254,17 @@ pub fn serve_windows(nonce: &str, caller: u32) -> anyhow::Result<()> {
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(480)
             .collect();
+        // Keep a copy where the administrator can read it after the helper exits;
+        // the pipe message can race with the application's request write.
+        let log_path = std::path::Path::new(windows::RUNTIME).join("helper.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "stage={stage} {detail}");
+        }
         let _ = writeln!(writer, "{detail}");
         let _ = writer.flush();
     }
@@ -220,10 +273,20 @@ pub fn serve_windows(nonce: &str, caller: u32) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn recover_windows() -> anyhow::Result<()> {
-    use v2rayr_platform::tun::windows;
+    use singport_platform::tun::windows;
     let _lock = windows::lock_runtime()?;
     windows::restore_network()?;
     Ok(())
+}
+
+// The wire delimiter is outside the JSON payload budget.
+fn read_request(input: impl BufRead) -> Option<TunRequest> {
+    let mut frame = Vec::new();
+    input
+        .take(singport_platform::tun::MAX_REQUEST_BYTES + 1)
+        .read_until(b'\n', &mut frame)
+        .ok()?;
+    serde_json::from_slice(frame.strip_suffix(b"\n")?).ok()
 }
 
 fn serve_io(reader: impl Read + Send + 'static, writer: &mut dyn Write) -> anyhow::Result<()> {
@@ -231,19 +294,19 @@ fn serve_io(reader: impl Read + Send + 'static, writer: &mut dyn Write) -> anyho
     trusted_executable(BRIDGE_CORE.as_ref())
         .context("validating administrator-installed TUN core")?;
     #[cfg(windows)]
-    use v2rayr_platform::tun::windows::network_cleared;
+    use singport_platform::tun::windows::network_cleared;
     #[cfg(target_os = "linux")]
     let runtime = "/run";
     #[cfg(target_os = "macos")]
     let runtime = "/private/var/run";
     #[cfg(windows)]
-    let runtime = v2rayr_platform::tun::windows::RUNTIME;
+    let runtime = singport_platform::tun::windows::RUNTIME;
     #[cfg(unix)]
-    let lock = v2rayr_platform::acquire_single_instance(
-        &std::path::Path::new(runtime).join("v2rayr-tun-bridge.lock"),
+    let lock = singport_platform::acquire_single_instance(
+        &std::path::Path::new(runtime).join("singport-tun-bridge.lock"),
     )?;
     #[cfg(unix)]
-    let v2rayr_platform::InstanceOutcome::Primary(_lock) = lock else {
+    let singport_platform::InstanceOutcome::Primary(_lock) = lock else {
         bail!("TUN bridge already in use")
     };
     if !network_cleared() {
@@ -257,14 +320,7 @@ fn serve_io(reader: impl Read + Send + 'static, writer: &mut dyn Write) -> anyho
     let (eof_sender, eof) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut input = BufReader::new(reader);
-        let mut frame = Vec::new();
-        let read = (&mut input)
-            .take(v2rayr_platform::tun::MAX_REQUEST_BYTES)
-            .read_until(b'\n', &mut frame);
-        if read.is_err() || frame.last() != Some(&b'\n') {
-            return;
-        }
-        let Ok(request) = serde_json::from_slice::<TunRequest>(&frame) else {
+        let Some(request) = read_request(&mut input) else {
             return;
         };
         if sender.send(request).is_err() {
@@ -278,7 +334,7 @@ fn serve_io(reader: impl Read + Send + 'static, writer: &mut dyn Write) -> anyho
     let request = receiver.recv_timeout(Duration::from_secs(5))?;
     request.validate()?;
     let directory = tempfile::Builder::new()
-        .prefix("v2rayr-tun-")
+        .prefix("singport-tun-")
         .tempdir_in(runtime)?;
     let config = directory.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&bridge_config(&request))?)?;
@@ -350,7 +406,7 @@ fn serve_io(reader: impl Read + Send + 'static, writer: &mut dyn Write) -> anyho
         std::thread::sleep(Duration::from_millis(30));
     }
     #[cfg(windows)]
-    v2rayr_platform::tun::windows::capture_network()
+    singport_platform::tun::windows::capture_network()
         .context("saving Windows interface state before TUN takeover")?;
     let mut bridge = Bridge::spawn(build("run"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -430,19 +486,19 @@ fn interface_ready() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn interface_ready() -> Option<String> {
-    let interface = v2rayr_platform::tun::mac_interface()?;
-    v2rayr_platform::tun::mac_has_capture_routes(&interface).then_some(interface)
+    let interface = singport_platform::tun::mac_interface()?;
+    singport_platform::tun::mac_has_capture_routes(&interface).then_some(interface)
 }
 
 #[cfg(windows)]
 fn interface_ready() -> Option<String> {
-    v2rayr_platform::tun::windows::interface_ready()
-        .then(|| v2rayr_platform::tun::INTERFACE.to_owned())
+    singport_platform::tun::windows::interface_ready()
+        .then(|| singport_platform::tun::INTERFACE.to_owned())
 }
 
 fn route_still_owned(interface: &str) -> bool {
     #[cfg(target_os = "macos")]
-    return v2rayr_platform::tun::mac_has_residual_routes(interface);
+    return singport_platform::tun::mac_has_residual_routes(interface);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = interface;
@@ -455,11 +511,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_limit_excludes_the_newline() {
+        let mut payload = br#"{"socks_port":10808,"upstream":"192.0.2.99","rules":null}"#.to_vec();
+        payload.resize(singport_platform::tun::MAX_REQUEST_BYTES as usize, b' ');
+        assert!(read_request(payload.as_slice()).is_none());
+        payload.push(b'\n');
+        assert!(read_request(payload.as_slice()).is_some());
+        payload.insert(0, b' ');
+        assert!(read_request(payload.as_slice()).is_none());
+    }
+
+    #[test]
     fn platform_configuration_keeps_the_privileged_bridge_narrow() {
         let request = TunRequest {
             socks_port: 10808,
+            bridge_password: None,
             upstream: "192.0.2.99".parse().unwrap(),
             rules: None,
+            lan_direct: true,
         };
         let config = bridge_config(&request);
         let inbound = &config["inbounds"][0];
@@ -475,7 +544,7 @@ mod tests {
         let rules = config["route"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|rule| rule["action"] == "reject"
             && rule["method"] == "drop"
-            && rule["ip_cidr"][0] == format!("{}/32", v2rayr_platform::tun::ADDRESS_V4)));
+            && rule["ip_cidr"][0] == format!("{}/32", singport_platform::tun::ADDRESS_V4)));
         #[cfg(target_os = "macos")]
         {
             assert!(inbound.get("interface_name").is_none());
@@ -484,28 +553,90 @@ mod tests {
             assert_eq!(rules[0]["port"], 53);
             assert_eq!(
                 rules[0]["ip_cidr"][0],
-                format!("{}/32", v2rayr_platform::tun::MAC_DNS_ADDRESS)
+                format!("{}/32", singport_platform::tun::MAC_DNS_ADDRESS)
             );
         }
         #[cfg(windows)]
         {
-            assert_eq!(inbound["interface_name"], v2rayr_platform::tun::INTERFACE);
+            assert_eq!(inbound["interface_name"], singport_platform::tun::INTERFACE);
             assert_eq!(inbound["strict_route"], true);
             assert!(inbound.get("iproute2_table_index").is_none());
         }
     }
 
+    #[test]
+    fn authenticated_handoff_only_sets_credentials_on_the_socks_outbound() {
+        let request = TunRequest {
+            socks_port: 10814,
+            upstream: "192.0.2.99".parse().unwrap(),
+            bridge_password: Some("a".repeat(32)),
+            rules: Some(Vec::new()),
+            lan_direct: true,
+        };
+        let config = bridge_config(&request);
+        assert_eq!(config["outbounds"][0]["server_port"], 10814);
+        assert_eq!(config["outbounds"][0]["username"], "tun");
+        assert_eq!(config["outbounds"][0]["password"], "a".repeat(32));
+        assert!(config["inbounds"][0].get("users").is_none());
+    }
+
+    #[test]
+    fn lan_direct_switch_controls_the_private_route_exclusions() {
+        let mut request = TunRequest {
+            socks_port: 10808,
+            bridge_password: None,
+            upstream: "192.0.2.99".parse().unwrap(),
+            rules: None,
+            lan_direct: true,
+        };
+        let excluded = |request: &TunRequest| -> Vec<String> {
+            bridge_config(request)["inbounds"][0]["route_exclude_address"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let with_lan = excluded(&request);
+        for cidr in singport_domain::FIXED_DIRECT_CIDRS
+            .iter()
+            .chain(singport_domain::LAN_DIRECT_CIDRS)
+        {
+            assert!(
+                with_lan.iter().any(|value| value == cidr),
+                "{cidr} in {with_lan:?}"
+            );
+        }
+        request.lan_direct = false;
+        let without_lan = excluded(&request);
+        for cidr in singport_domain::FIXED_DIRECT_CIDRS {
+            assert!(
+                without_lan.iter().any(|value| value == cidr),
+                "{cidr} in {without_lan:?}"
+            );
+        }
+        for cidr in singport_domain::LAN_DIRECT_CIDRS {
+            assert!(
+                !without_lan.iter().any(|value| value == cidr),
+                "{cidr} in {without_lan:?}"
+            );
+        }
+        assert!(without_lan.iter().any(|value| value == "192.0.2.99/32"));
+    }
+
     #[cfg(target_os = "macos")]
-    fn scoped_rules() -> Vec<v2rayr_platform::tun::TunRule> {
-        use v2rayr_platform::tun::{TunRule, TunRuleAction, TunRuleTarget};
+    fn scoped_rules() -> Vec<singport_platform::tun::TunRule> {
+        use singport_platform::tun::{TunRule, TunRuleAction, TunRuleTarget};
         vec![
             TunRule {
                 applications: vec!["/Applications/Client.app/Contents/MacOS/Client".into()],
+                process_names: Vec::new(),
                 target: TunRuleTarget::Domain("example.com".into()),
                 action: TunRuleAction::Proxy,
             },
             TunRule {
                 applications: vec!["/Applications/Client.app/Contents/MacOS/Client Helper".into()],
+                process_names: Vec::new(),
                 target: TunRuleTarget::Any,
                 action: TunRuleAction::Block,
             },
@@ -517,8 +648,10 @@ mod tests {
     fn rule_mode_routes_before_the_socks_bridge_and_defaults_to_direct() {
         let mut request = TunRequest {
             socks_port: 10808,
+            bridge_password: Some("a".repeat(32)),
             upstream: "192.0.2.99".parse().unwrap(),
             rules: Some(scoped_rules()),
+            lan_direct: true,
         };
         request.validate().unwrap();
         let config = bridge_config(&request);
@@ -546,19 +679,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set V2RAYR_TEST_SING_BOX to a real local sing-box executable"]
+    #[ignore = "set SINGPORT_TEST_SING_BOX to a real local sing-box executable"]
     fn installed_sing_box_accepts_the_generated_bridge_config() {
-        let core = std::env::var_os("V2RAYR_TEST_SING_BOX").expect("core executable");
+        let core = std::env::var_os("SINGPORT_TEST_SING_BOX").expect("core executable");
         let request = TunRequest {
             socks_port: 10808,
+            bridge_password: None,
             upstream: "192.0.2.99".parse().unwrap(),
             rules: None,
+            lan_direct: true,
         };
         let requests = vec![request];
         #[cfg(target_os = "macos")]
         let requests = {
             let mut rule_request = requests[0].clone();
             rule_request.rules = Some(scoped_rules());
+            rule_request.bridge_password = Some("a".repeat(32));
             [requests, vec![rule_request]].concat()
         };
         let dir = tempfile::tempdir().unwrap();

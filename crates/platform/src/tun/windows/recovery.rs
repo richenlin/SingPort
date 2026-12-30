@@ -17,7 +17,7 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::GUID;
 
-const JOURNAL: &str = r"C:\Program Files\v2rayR\windows-tun\run\network-v2.json";
+const JOURNAL: &str = r"C:\Program Files\Singport\windows-tun\run\network-v2.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +80,17 @@ pub fn capture_network() -> io::Result<()> {
 }
 
 pub fn restore_network() -> io::Result<()> {
+    restore_interfaces()?;
+    // The elevated caller holds the validated runtime lock. A killed helper
+    // cannot drop its TempDir. Cleanup must not undo successful recovery or
+    // leave a network journal pending on account of a locked log file.
+    if let Err(error) = cleanup_sessions(Path::new(super::RUNTIME), super::install::check_acl) {
+        eprintln!("Windows TUN session cleanup deferred: {error}");
+    }
+    Ok(())
+}
+
+fn restore_interfaces() -> io::Result<()> {
     if !recovery_pending()? {
         return Ok(());
     }
@@ -98,6 +109,68 @@ pub fn restore_network() -> io::Result<()> {
     }
     result?;
     std::fs::remove_file(Path::new(JOURNAL))
+}
+
+fn cleanup_sessions(root: &Path, trusted: impl Fn(&str) -> io::Result<()>) -> io::Result<()> {
+    use std::fs;
+    // Never recurse. Only remove the exact six-character tempfile layout
+    // and known regular files. Skip unknown entries and all reparse points.
+    'directory: for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .and_then(|s| s.strip_prefix("singport-tun-"))
+            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let Some(path) = dir.to_str() else { continue };
+        if !super::regular(path, true) || trusted(path).is_err() {
+            continue;
+        }
+        let mut config = None;
+        let mut logs = Vec::new();
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            if !matches!(
+                item.file_name().to_str(),
+                Some("config.json" | "check.log" | "run.log")
+            ) || !item
+                .path()
+                .to_str()
+                .is_some_and(|p| super::regular(p, false) && trusted(p).is_ok())
+            {
+                continue 'directory;
+            }
+            if item.file_name() == "config.json" {
+                config = Some(item.path());
+            } else {
+                logs.push(item.path());
+            }
+        }
+        // A matching name alone is insufficient (e.g. singport-tun-backup).
+        // Keep the config until last so a locked log is retryable.
+        let Some(config) = config else { continue };
+        let input = io::Read::take(fs::File::open(&config)?, 64 * 1024);
+        let Ok(value) = serde_json::from_reader::<_, serde_json::Value>(input) else {
+            continue;
+        };
+        let inbound = &value["inbounds"][0];
+        if inbound["type"] != "tun"
+            || inbound["interface_name"] != crate::tun::INTERFACE
+            || value["outbounds"][0]["tag"] != "bridge"
+        {
+            continue;
+        }
+        for log in logs {
+            fs::remove_file(log)?;
+        }
+        fs::remove_file(config)?;
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn restore_interface(entry: Interface) -> io::Result<()> {
@@ -135,5 +208,52 @@ fn restore_interface(entry: Interface) -> io::Result<()> {
         Err(super::invalid(
             "Windows TUN WeakHostSend 恢复未通过读回检查",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn orphan_cleanup_only_removes_known_trusted_session_files() {
+        let root = tempfile::tempdir().unwrap();
+        let make = |suffix: &str| {
+            let dir = root.path().join(format!("singport-tun-{suffix}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("config.json"), br#"{"inbounds":[{"type":"tun","interface_name":"singport-tun0"}],"outbounds":[{"tag":"bridge"}]}"#).unwrap();
+            for file in ["check.log", "run.log"] {
+                fs::write(dir.join(file), b"fixture").unwrap();
+            }
+            dir
+        };
+        let orphan = make("A7bcD0");
+        let backup = make("backup");
+        fs::write(backup.join("config.json"), b"{}").unwrap();
+        let other = make("backup-1");
+        let unexpected = make("Extra1");
+        fs::write(unexpected.join("keep"), b"keep").unwrap();
+        let denied = make("Denied");
+        let nested = make("Nested");
+        fs::remove_file(nested.join("run.log")).unwrap();
+        fs::create_dir(nested.join("run.log")).unwrap();
+        let lock = root.path().join("singport-tun-bridge.lock");
+        fs::write(&lock, b"").unwrap();
+        for _ in 0..2 {
+            cleanup_sessions(root.path(), |p| {
+                if Path::new(p) == denied {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        }
+        assert!(!orphan.exists());
+        assert!(lock.exists());
+        for dir in [other, unexpected, denied, nested, backup] {
+            assert!(dir.join("config.json").exists());
+        }
     }
 }

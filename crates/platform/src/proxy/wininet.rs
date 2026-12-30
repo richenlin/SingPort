@@ -757,11 +757,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "rewrites the current user's proxy; set V2RAYR_TEST_WININET=1"]
+    #[ignore = "rewrites the current user's proxy; set SINGPORT_TEST_WININET=1"]
     fn unsafe_bypass_round_trip_keeps_the_other_fields() {
         use crate::proxy::native::Backend;
         assert_eq!(
-            std::env::var("V2RAYR_TEST_WININET").as_deref(),
+            std::env::var("SINGPORT_TEST_WININET").as_deref(),
             Ok("1"),
             "rewrites the current user's proxy settings"
         );
@@ -780,14 +780,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires an isolated Windows test account and V2RAYR_TEST_WININET=1"]
+    #[ignore = "requires an isolated Windows test account and SINGPORT_TEST_WININET=1"]
     fn real_wininet_round_trip() {
         use crate::proxy::{
             SystemProxy, TakeoverSnapshot,
             native::{Backend, NativeProxy},
         };
         assert_eq!(
-            std::env::var("V2RAYR_TEST_WININET").as_deref(),
+            std::env::var("SINGPORT_TEST_WININET").as_deref(),
             Ok("1"),
             "use an isolated Windows test account"
         );

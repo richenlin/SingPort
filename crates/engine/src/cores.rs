@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use v2rayr_domain::CoreKind;
-use v2rayr_platform::AppPaths;
+use singport_domain::CoreKind;
+use singport_platform::AppPaths;
 
 use crate::EngineError;
 
@@ -22,8 +22,6 @@ pub struct CoreProbe {
 #[derive(Debug, Clone, Default)]
 pub struct CoreBinaries {
     sing_box: Option<PathBuf>,
-    xray: Option<PathBuf>,
-    mihomo: Option<PathBuf>,
 }
 
 impl CoreBinaries {
@@ -35,25 +33,12 @@ impl CoreBinaries {
         let bin = paths.core_bin_dir();
         Self {
             sing_box: bundled_core(bundled, "sing-box").or_else(|| locate(&bin, "sing-box")),
-            xray: bundled_core(bundled, "xray").or_else(|| locate(&bin, "xray")),
-            mihomo: locate(&bin, "mihomo"),
         }
     }
 
-    pub fn with_overrides(
-        mut self,
-        sing_box: Option<PathBuf>,
-        xray: Option<PathBuf>,
-        mihomo: Option<PathBuf>,
-    ) -> Self {
+    pub fn with_overrides(mut self, sing_box: Option<PathBuf>) -> Self {
         if sing_box.is_some() {
             self.sing_box = sing_box;
-        }
-        if xray.is_some() {
-            self.xray = xray;
-        }
-        if mihomo.is_some() {
-            self.mihomo = mihomo;
         }
         self
     }
@@ -61,8 +46,6 @@ impl CoreBinaries {
     pub fn path(&self, core: CoreKind) -> Option<&Path> {
         match core {
             CoreKind::SingBox => self.sing_box.as_deref(),
-            CoreKind::Xray => self.xray.as_deref(),
-            CoreKind::Mihomo => self.mihomo.as_deref(),
         }
     }
 
@@ -74,7 +57,7 @@ impl CoreBinaries {
 
     /// Protocol ids each installed kernel can serve, for the settings page.
     pub fn installed(&self) -> Vec<CoreKind> {
-        [CoreKind::SingBox, CoreKind::Xray, CoreKind::Mihomo]
+        [CoreKind::SingBox]
             .into_iter()
             .filter(|core| self.path(*core).is_some())
             .collect()
@@ -82,7 +65,7 @@ impl CoreBinaries {
 }
 
 fn bundled_core(dir: Option<&Path>, name: &str) -> Option<PathBuf> {
-    let path = dir?.join(binary_name(&format!("v2rayr-core-{name}")));
+    let path = dir?.join(binary_name(&format!("singport-core-{name}")));
     is_executable(&path).then_some(path)
 }
 
@@ -114,20 +97,13 @@ fn which(name: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// `sing-box version` / `xray version` / `mihomo -v`.
+/// `sing-box version`.
 pub async fn probe(kind: CoreKind, program: &Path) -> Result<CoreProbe, EngineError> {
     let path = program.to_path_buf();
     let moved = path.clone();
     let task = tokio::task::spawn_blocking(move || {
         let mut command = Command::new(&moved);
-        match kind {
-            CoreKind::Mihomo => {
-                command.arg("-v");
-            }
-            _ => {
-                command.arg("version");
-            }
-        }
+        command.arg("version");
         #[cfg(windows)]
         crate::process::hide_console(&mut command);
         command.output()
@@ -154,7 +130,7 @@ pub async fn probe(kind: CoreKind, program: &Path) -> Result<CoreProbe, EngineEr
     })
 }
 
-/// Pull `1.11.3` out of `sing-box version 1.11.3` or `Xray 1.8.24 (Xray, Penetrates Everything.)`.
+/// Pull `1.11.3` out of `sing-box version 1.11.3`.
 pub fn parse_version(output: &str) -> Option<&str> {
     output.split_whitespace().find_map(|token| {
         let trimmed = token.trim_start_matches('v').trim_end_matches(',');
@@ -180,13 +156,6 @@ pub fn launch_arguments(kind: CoreKind, config: &Path, data_dir: &Path) -> Vec<S
             config.display().to_string(),
             "-D".into(),
             data_dir.display().to_string(),
-        ],
-        CoreKind::Xray => vec!["run".into(), "-c".into(), config.display().to_string()],
-        CoreKind::Mihomo => vec![
-            "-d".into(),
-            data_dir.display().to_string(),
-            "-f".into(),
-            config.display().to_string(),
         ],
     }
 }
@@ -224,29 +193,25 @@ mod tests {
         let bundled = temp.path().join("bundle");
         std::fs::create_dir_all(paths.core_bin_dir()).unwrap();
         std::fs::create_dir_all(&bundled).unwrap();
-        for (kind, name) in [(CoreKind::SingBox, "sing-box"), (CoreKind::Xray, "xray")] {
-            let user = paths.core_bin_dir().join(binary_name(name));
-            let shipped = bundled.join(binary_name(&format!("v2rayr-core-{name}")));
-            std::fs::write(&user, b"user").unwrap();
-            std::fs::write(&shipped, b"bundle").unwrap();
-            assert_eq!(
-                CoreBinaries::discover_with_bundle(&paths, Some(&bundled)).path(kind),
-                Some(shipped.as_path())
-            );
-            assert_eq!(
-                CoreBinaries::discover(&paths).path(kind),
-                Some(user.as_path())
-            );
-        }
+        let kind = CoreKind::SingBox;
+        let name = "sing-box";
+        let user = paths.core_bin_dir().join(binary_name(name));
+        let shipped = bundled.join(binary_name(&format!("singport-core-{name}")));
+        std::fs::write(&user, b"user").unwrap();
+        std::fs::write(&shipped, b"bundle").unwrap();
+        assert_eq!(
+            CoreBinaries::discover_with_bundle(&paths, Some(&bundled)).path(kind),
+            Some(shipped.as_path())
+        );
+        assert_eq!(
+            CoreBinaries::discover(&paths).path(kind),
+            Some(user.as_path())
+        );
     }
 
     #[test]
     fn version_is_extracted_from_common_banners() {
         assert_eq!(parse_version("sing-box version 1.11.3"), Some("1.11.3"));
-        assert_eq!(
-            parse_version("Xray 1.8.24 (Xray, Penetrates Everything.) Custom (go1.22.7)"),
-            Some("1.8.24")
-        );
         assert_eq!(parse_version("v1.19.0"), Some("1.19.0"));
         assert_eq!(parse_version("no version here"), None);
     }
@@ -259,14 +224,6 @@ mod tests {
             launch_arguments(CoreKind::SingBox, config, data),
             vec!["run", "-c", "/tmp/c.json", "-D", "/tmp/data"]
         );
-        assert_eq!(
-            launch_arguments(CoreKind::Xray, config, data),
-            vec!["run", "-c", "/tmp/c.json"]
-        );
-        assert_eq!(
-            launch_arguments(CoreKind::Mihomo, config, data),
-            vec!["-d", "/tmp/data", "-f", "/tmp/c.json"]
-        );
     }
 
     #[test]
@@ -274,6 +231,6 @@ mod tests {
         let binaries = CoreBinaries::default();
         let error = binaries.require(CoreKind::SingBox).expect_err("missing");
         assert!(matches!(error, EngineError::MissingCore { .. }));
-        assert_eq!(error.code(), v2rayr_domain::ErrorCode::CoreMissing);
+        assert_eq!(error.code(), singport_domain::ErrorCode::CoreMissing);
     }
 }

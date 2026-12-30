@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use v2rayr_domain::CoreKind;
+use singport_domain::CoreKind;
 
 use crate::EngineError;
 
@@ -24,8 +24,6 @@ pub struct CoreRelease {
 }
 
 const SINGBOX_VERSION: &str = "1.14.4";
-const XRAY_VERSION: &str = "26.11.9";
-const MIHOMO_VERSION: &str = "1.19.33";
 
 /// Official assets and SHA-256 digests for the supported OS/architecture pairs.
 pub fn default_release(kind: CoreKind) -> Option<CoreRelease> {
@@ -33,77 +31,39 @@ pub fn default_release(kind: CoreKind) -> Option<CoreRelease> {
 }
 
 fn release_for(kind: CoreKind, os: &str, arch: &str) -> Option<CoreRelease> {
-    let (slug, xray, extension, digests) = match (os, arch) {
+    let (slug, extension, digest) = match (os, arch) {
         ("macos", "aarch64") => (
             "darwin-arm64",
-            "macos-arm64-v8a",
-            ["tar.gz", "gz"],
-            [
-                "0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838",
-                "233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26",
-                "060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6",
-            ],
+            "tar.gz",
+            "0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838",
         ),
         ("macos", "x86_64") => (
             "darwin-amd64",
-            "macos-64",
-            ["tar.gz", "gz"],
-            [
-                "eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25",
-                "488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0",
-                "551ae54ef8d77a5e21f7a8185a59b441fb13a0fb0514fcdef5ca2816f6f50015",
-            ],
+            "tar.gz",
+            "eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25",
         ),
         ("linux", "x86_64") => (
             "linux-amd64",
-            "linux-64",
-            ["tar.gz", "gz"],
-            [
-                "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968",
-                "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-                "132f6f3edf9a65e62f04853aed3358472e0b2b7666daa8419edfa2ddf5bb6323",
-            ],
+            "tar.gz",
+            "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968",
         ),
         ("linux", "aarch64") => (
             "linux-arm64",
-            "linux-arm64-v8a",
-            ["tar.gz", "gz"],
-            [
-                "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26",
-                "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-                "ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187",
-            ],
+            "tar.gz",
+            "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26",
         ),
         ("windows", "x86_64") => (
             "windows-amd64",
-            "windows-64",
-            ["zip", "zip"],
-            [
-                "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df",
-                "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d",
-                "6ab2180875f9f6fff8b19386d760daec257f66b45f72b3afc650634272fa837a",
-            ],
+            "zip",
+            "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df",
         ),
         _ => return None,
     };
-    let (version, repo, asset, digest) = match kind {
+    let (version, repo, asset) = match kind {
         CoreKind::SingBox => (
             SINGBOX_VERSION,
             "SagerNet/sing-box",
-            format!("sing-box-{SINGBOX_VERSION}-{slug}.{}", extension[0]),
-            digests[0],
-        ),
-        CoreKind::Xray => (
-            XRAY_VERSION,
-            "XTLS/Xray-core",
-            format!("Xray-{xray}.zip"),
-            digests[1],
-        ),
-        CoreKind::Mihomo => (
-            MIHOMO_VERSION,
-            "MetaCubeX/mihomo",
-            format!("mihomo-{slug}-v{MIHOMO_VERSION}.{}", extension[1]),
-            digests[2],
+            format!("sing-box-{SINGBOX_VERSION}-{slug}.{extension}"),
         ),
     };
     Some(CoreRelease {
@@ -176,8 +136,19 @@ pub async fn download_core(
     let staged_target = stage.path().join(crate::cores::binary_name(kind.as_str()));
     std::fs::copy(&binary, &staged_target)?;
     make_executable(&staged_target)?;
+    // The pinned Windows archive ships Cronet next to sing-box. Never load
+    // a companion from the process working directory or a separate download.
+    #[cfg(windows)]
+    {
+        let lib = binary.with_file_name("libcronet.dll");
+        if official || lib.is_file() {
+            let destination = dir.join("libcronet.dll");
+            if !destination.is_file() || std::fs::read(&destination)? != std::fs::read(&lib)? {
+                std::fs::rename(lib, destination)?;
+            }
+        }
+    }
     std::fs::rename(&staged_target, &target)?;
-    install_geodata(&unpack, &binary, dir);
     if let Some(license) = binary.parent().map(|path| path.join("LICENSE"))
         && license.is_file()
     {
@@ -205,7 +176,7 @@ async fn fetch(url: &str, official: bool) -> Result<Vec<u8>, EngineError> {
         None
     };
     let client = reqwest::Client::builder()
-        .user_agent(concat!("v2rayR/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Singport/", env!("CARGO_PKG_VERSION")))
         // An unreachable system proxy should not hold a first-run install
         // until the full archive download deadline before trying curl.
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -376,34 +347,6 @@ fn extract(archive: &Path, into: &Path, kind: CoreKind) -> Result<(), EngineErro
     Ok(())
 }
 
-/// Xray refuses to start routing rules without `geoip.dat` / `geosite.dat`, and
-/// ships both in its release archive. Copy them next to the binary so an
-/// installed kernel is actually runnable, instead of failing later with
-/// "failed to open geoip.dat".
-fn install_geodata(stage: &Path, binary: &Path, dir: &Path) {
-    let Some(root) = binary.parent() else {
-        return;
-    };
-    for name in ["geoip.dat", "geosite.dat"] {
-        let source = [
-            root.join(name),
-            stage.join(name),
-            stage.join("payload").join(name),
-        ]
-        .into_iter()
-        .find(|path| path.is_file());
-        if let Some(source) = source {
-            let target = dir.join(name);
-            match std::fs::copy(&source, &target) {
-                Ok(_) => tracing::info!(target: "engine", file = name, "已安装内核数据文件"),
-                Err(error) => {
-                    tracing::warn!(target: "engine", file = name, %error, "内核数据文件复制失败")
-                }
-            }
-        }
-    }
-}
-
 fn find_binary(root: &Path, kind: CoreKind) -> Option<PathBuf> {
     let wanted = crate::cores::binary_name(kind.as_str());
     let mut stack = vec![root.to_path_buf()];
@@ -416,15 +359,7 @@ fn find_binary(root: &Path, kind: CoreKind) -> Option<PathBuf> {
             } else if path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.eq_ignore_ascii_case(&wanted)
-                        || cfg!(windows)
-                            && kind == CoreKind::Mihomo
-                            && name
-                                .to_ascii_lowercase()
-                                .starts_with("mihomo-windows-amd64")
-                            && name.to_ascii_lowercase().ends_with(".exe")
-                })
+                .is_some_and(|name| name.eq_ignore_ascii_case(&wanted))
             {
                 return Some(path);
             }
@@ -455,30 +390,23 @@ mod tests {
 
     #[test]
     fn releases_are_https_and_named_after_the_kernel() {
-        for kind in [CoreKind::SingBox, CoreKind::Xray, CoreKind::Mihomo] {
-            let release = default_release(kind).expect("release");
-            assert!(release.url.starts_with("https://"));
-            assert!(
-                release.url.contains(kind.as_str())
-                    || kind == CoreKind::Xray && release.url.contains("Xray")
-            );
-        }
+        let release = default_release(CoreKind::SingBox).expect("release");
+        assert!(release.url.starts_with("https://"));
+        assert!(release.url.contains("sing-box"));
     }
 
     #[test]
     fn supported_assets_have_exact_archive_formats_and_digests() {
-        for kind in [CoreKind::SingBox, CoreKind::Xray, CoreKind::Mihomo] {
-            let release = release_for(kind, "windows", "x86_64").unwrap();
-            assert!(release.url.ends_with(".zip"));
-            assert_eq!(release.sha256.unwrap().len(), 64);
-            assert!(release_for(kind, "windows", "aarch64").is_none());
-            assert!(
-                release_for(kind, "linux", "aarch64")
-                    .unwrap()
-                    .url
-                    .contains("arm64")
-            );
-        }
+        let release = release_for(CoreKind::SingBox, "windows", "x86_64").unwrap();
+        assert!(release.url.ends_with(".zip"));
+        assert_eq!(release.sha256.unwrap().len(), 64);
+        assert!(release_for(CoreKind::SingBox, "windows", "aarch64").is_none());
+        assert!(
+            release_for(CoreKind::SingBox, "linux", "aarch64")
+                .unwrap()
+                .url
+                .contains("arm64")
+        );
     }
 
     #[test]
@@ -493,30 +421,16 @@ mod tests {
 
     #[test]
     fn the_archive_keeps_the_url_extension() {
-        assert_eq!(archive_suffix("https://x/Xray-macos-arm64-v8a.zip"), ".zip");
+        assert_eq!(
+            archive_suffix("https://x/kernel-macos-arm64-v8a.zip"),
+            ".zip"
+        );
         assert_eq!(
             archive_suffix("https://x/sing-box-1.11.15-darwin-arm64.tar.gz?download=1"),
             ".tar.gz"
         );
-        assert_eq!(archive_suffix("https://x/mihomo.gz#frag"), ".gz");
+        assert_eq!(archive_suffix("https://x/kernel.gz#frag"), ".gz");
         assert_eq!(archive_suffix("https://x/binary"), "");
-    }
-
-    #[test]
-    fn geodata_next_to_the_binary_is_installed() {
-        let stage = tempfile::tempdir().expect("stage");
-        let dir = tempfile::tempdir().expect("dir");
-        let nested = stage.path().join("Xray-macos-arm64-v8a");
-        std::fs::create_dir_all(&nested).expect("mkdir");
-        let binary = nested.join("xray");
-        std::fs::write(&binary, b"#!/bin/sh\n").expect("binary");
-        std::fs::write(nested.join("geoip.dat"), b"geo").expect("geoip");
-        std::fs::write(nested.join("geosite.dat"), b"geosite").expect("geosite");
-
-        install_geodata(stage.path(), &binary, dir.path());
-
-        assert!(dir.path().join("geoip.dat").is_file());
-        assert!(dir.path().join("geosite.dat").is_file());
     }
 
     #[test]
@@ -537,14 +451,14 @@ mod tests {
     async fn a_custom_url_without_a_digest_is_a_request_error() {
         let dir = tempfile::tempdir().expect("dir");
         let error = download_core(
-            CoreKind::Xray,
+            CoreKind::SingBox,
             dir.path(),
-            Some("https://example.invalid/xray.zip"),
+            Some("https://example.invalid/sing-box.zip"),
             None,
         )
         .await
         .expect_err("a custom URL without a digest must be refused");
-        assert_eq!(error.code(), v2rayr_domain::ErrorCode::InvalidValue);
+        assert_eq!(error.code(), singport_domain::ErrorCode::InvalidValue);
         assert!(
             !error.to_string().contains("exited during startup"),
             "a bad request must not be reported as a kernel crash: {error}"

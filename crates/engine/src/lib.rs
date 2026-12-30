@@ -15,7 +15,7 @@ pub mod logs;
 pub mod process;
 pub mod traffic;
 
-use v2rayr_domain::{CoreKind, ErrorCode};
+use singport_domain::{CoreKind, ErrorCode};
 
 pub use check::{CheckOutcome, check_config};
 pub use clash::{ClashClient, ClashSample};

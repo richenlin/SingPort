@@ -14,7 +14,6 @@
 //! logic is covered by tests with a scripted runner instead of mocks of the OS.
 
 pub mod autostart;
-pub mod pac;
 pub mod paths;
 pub mod ports;
 pub mod proxy;
@@ -24,9 +23,6 @@ pub mod tun;
 use thiserror::Error;
 
 pub use autostart::{Autostart, LaunchAgentAutostart};
-pub use pac::{
-    PacMatch, PacOverride, PacServer, render_pac, render_pac_with_overrides, render_pac_with_rules,
-};
 pub use paths::AppPaths;
 pub use ports::PortState;
 pub use ports::Ports;
@@ -55,8 +51,8 @@ pub enum PlatformError {
 }
 
 impl PlatformError {
-    pub fn code(&self) -> v2rayr_domain::ErrorCode {
-        use v2rayr_domain::ErrorCode;
+    pub fn code(&self) -> singport_domain::ErrorCode {
+        use singport_domain::ErrorCode;
         match self {
             Self::PermissionDenied(_) => ErrorCode::PermissionDenied,
             Self::Unsupported(_) => ErrorCode::TakeoverFailed,

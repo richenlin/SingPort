@@ -10,11 +10,11 @@ import subprocess
 import threading
 import time
 
-if os.environ.get("V2RAYR_TUN_ISOLATED_TEST") != "1":
+if os.environ.get("SINGPORT_TUN_ISOLATED_TEST") != "1":
     raise SystemExit("Use a disposable Linux network namespace.")
 
-HELPER = "/usr/local/libexec/v2rayr/v2rayr-helper"
-TUN = pathlib.Path("/sys/class/net/v2rayr-tun0")
+HELPER = "/usr/local/libexec/singport/singport-helper"
+TUN = pathlib.Path("/sys/class/net/singport-tun0")
 DEST = "198.51.100.20"
 
 

@@ -14,6 +14,20 @@ mod wininet;
 
 pub use native::{NativeProxyJournal, NativeProxyKind};
 
+/// Whether this desktop offers a system proxy setting the app can take over.
+/// Linux only has one on GNOME; elsewhere the UI offers the local port instead
+/// of claiming a takeover that cannot happen.
+pub fn system_proxy_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        gsettings::desktop_supported()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Select the adapter for the current desktop. Each adapter captures its own
 /// state; manual mode never calls into the desktop integration.
 pub fn system_proxy() -> Arc<dyn SystemProxy> {
@@ -64,8 +78,8 @@ pub struct ProxyTarget {
     pub http: Option<ProxyEndpoint>,
     pub https: Option<ProxyEndpoint>,
     pub socks: Option<ProxyEndpoint>,
-    /// When set, every service is pointed at this PAC URL and the manual proxy
-    /// slots are switched off, per the design doc ("PAC 模式…同时关闭系统手动代理").
+    /// A PAC URL we once pointed the system at. No longer written by the app,
+    /// but snapshots from those versions must still restore it exactly.
     pub pac: Option<String>,
     pub bypass: Vec<String>,
     pub mode: BypassMode,

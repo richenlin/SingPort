@@ -5,17 +5,17 @@ use serde::{Deserialize, Serialize};
 use crate::PlatformError;
 
 #[cfg(target_os = "linux")]
-pub const HELPER: &str = "/usr/local/libexec/v2rayr/v2rayr-helper";
+pub const HELPER: &str = "/usr/local/libexec/singport/singport-helper";
 #[cfg(target_os = "linux")]
-pub const BRIDGE_CORE: &str = "/usr/local/libexec/v2rayr/sing-box";
+pub const BRIDGE_CORE: &str = "/usr/local/libexec/singport/sing-box";
 #[cfg(target_os = "macos")]
-pub const HELPER: &str = "/Library/PrivilegedHelperTools/v2rayr/v2rayr-helper";
+pub const HELPER: &str = "/Library/PrivilegedHelperTools/singport/singport-helper";
 #[cfg(target_os = "macos")]
-pub const BRIDGE_CORE: &str = "/Library/PrivilegedHelperTools/v2rayr/sing-box";
+pub const BRIDGE_CORE: &str = "/Library/PrivilegedHelperTools/singport/sing-box";
 #[cfg(windows)]
-pub const HELPER: &str = r"C:\Program Files\v2rayR\windows-tun\v2rayr-helper.exe";
+pub const HELPER: &str = r"C:\Program Files\Singport\windows-tun\singport-helper.exe";
 #[cfg(windows)]
-pub const BRIDGE_CORE: &str = r"C:\Program Files\v2rayR\windows-tun\sing-box.exe";
+pub const BRIDGE_CORE: &str = r"C:\Program Files\Singport\windows-tun\sing-box.exe";
 pub const ADDRESS: &str = "172.30.254.1/30";
 pub const ADDRESS_V4: &str = "172.30.254.1";
 pub const ADDRESS_V6: &str = "fd5b:67f3:2a9c::1";
@@ -23,7 +23,7 @@ pub const ADDRESS_V6: &str = "fd5b:67f3:2a9c::1";
 pub const MAC_DNS_ADDRESS: &str = "198.18.0.53";
 #[cfg(windows)]
 pub mod windows;
-pub const INTERFACE: &str = "v2rayr-tun0";
+pub const INTERFACE: &str = "singport-tun0";
 pub const ROUTE_TABLE: u32 = 18622;
 pub const RULE_INDEX: u32 = 18622;
 
@@ -228,6 +228,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requests_without_lan_direct_default_to_true() {
+        let parsed: TunRequest =
+            serde_json::from_str(r#"{"socks_port":10808,"upstream":"192.0.2.1"}"#).unwrap();
+        assert!(parsed.lan_direct);
+        assert!(
+            serde_json::to_value(&parsed)
+                .unwrap()
+                .get("lan_direct")
+                .is_none()
+        );
+        let parsed: TunRequest = serde_json::from_str(
+            r#"{"socks_port":10808,"upstream":"192.0.2.1","lan_direct":false}"#,
+        )
+        .unwrap();
+        assert!(!parsed.lan_direct);
+        assert_eq!(serde_json::to_value(&parsed).unwrap()["lan_direct"], false);
+    }
+
+    #[test]
+    fn rule_bounds_accept_windows_paths_and_the_exact_limit_and_reject_overflow() {
+        let rule = |count: usize| -> Vec<TunRule> {
+            (0..count)
+                .map(|_| TunRule {
+                    applications: vec![r"C:\Apps\client.exe".into()],
+                    process_names: Vec::new(),
+                    target: TunRuleTarget::Any,
+                    action: TunRuleAction::Proxy,
+                })
+                .collect()
+        };
+        let request = |rules: Vec<TunRule>| TunRequest {
+            socks_port: 10808,
+            bridge_password: Some("a".repeat(32)),
+            upstream: "192.0.2.1".parse().unwrap(),
+            rules: Some(rules),
+            lan_direct: true,
+        };
+        assert!(request(rule(256)).validate_for(true).is_ok());
+        assert!(request(rule(257)).validate_for(true).is_err());
+        assert!(
+            request(rule(1)).validate_for(true).is_ok(),
+            "windows paths are accepted"
+        );
+        let mut invalid = request(rule(1));
+        assert!(invalid.validate_for(false).is_err());
+        invalid.bridge_password = None;
+        assert!(invalid.validate_for(true).is_err());
+        invalid.bridge_password = Some("a".repeat(32));
+        invalid.rules = None;
+        assert!(invalid.validate_for(true).is_err());
+        let huge = TunRule {
+            applications: (0..32)
+                .map(|index| format!("/{}{index}", "a".repeat(4092)))
+                .collect(),
+            process_names: Vec::new(),
+            target: TunRuleTarget::Any,
+            action: TunRuleAction::Proxy,
+        };
+        let mut boundary = request(vec![huge]);
+        let excess = serde_json::to_vec(&boundary).unwrap().len() - MAX_REQUEST_BYTES as usize;
+        assert!(excess > 0);
+        assert!(boundary.validate_for(true).is_err());
+        let path = &mut boundary.rules.as_mut().unwrap()[0].applications[0];
+        path.truncate(path.len() - excess);
+        assert_eq!(
+            serde_json::to_vec(&boundary).unwrap().len() as u64,
+            MAX_REQUEST_BYTES
+        );
+        assert!(boundary.validate_for(true).is_ok());
+        boundary.rules.as_mut().unwrap()[0].applications[0].push('x');
+        assert!(boundary.validate_for(true).is_err());
+    }
+
+    #[test]
     fn darwin_missing_ipv6_route_can_exit_successfully() {
         assert_eq!(
             parse_mac_route(true, "", "route: writing to routing socket: not in table\n").unwrap(),
@@ -257,12 +331,41 @@ en0: flags=8863
 }
 
 pub const RULE_ROUTING_SUPPORTED: bool = cfg!(target_os = "macos");
+pub const RULE_CAPABILITY: &str = "tun-rules-v3";
+pub const GLOBAL_CAPABILITY: &str = "tun-global-v3";
+pub const MAX_RULES: usize = 256;
 pub const MAX_REQUEST_BYTES: u64 = 128 * 1024;
+
+/// Whether a TUN rule request can actually run on this machine: on macOS the
+/// installed helper must also understand the structured rule protocol.
+pub fn rule_routing_ready() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        RULE_ROUTING_SUPPORTED && provisioned() && helper_compatible(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        RULE_ROUTING_SUPPORTED
+    }
+}
+
+/// Why rule routing is not available here, for the preflight message.
+pub fn rule_routing_unavailable_reason() -> &'static str {
+    if RULE_ROUTING_SUPPORTED {
+        "已部署的 TUN helper 版本过旧，请更新以启用规则分流"
+    } else {
+        "当前平台尚未开放 TUN 规则分流"
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunRule {
+    #[serde(default)]
     pub applications: Vec<String>,
+    /// Executable file names matched regardless of install path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_names: Vec<String>,
     pub target: TunRuleTarget,
     pub action: TunRuleAction,
 }
@@ -286,43 +389,98 @@ pub enum TunRuleAction {
 
 impl TunRule {
     fn valid(&self) -> bool {
-        let target =
-            match &self.target {
-                TunRuleTarget::Any => !self.applications.is_empty(),
-                TunRuleTarget::Domain(value) | TunRuleTarget::DomainSuffix(value) => {
-                    !value.is_empty()
-                        && value.len() <= 253
-                        && value.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')
-                        })
-                }
-                TunRuleTarget::IpCidr(value) => value.split_once('/').is_some_and(|(ip, bits)| {
+        let target = match &self.target {
+            TunRuleTarget::Any => !self.applications.is_empty() || !self.process_names.is_empty(),
+            TunRuleTarget::Domain(value) | TunRuleTarget::DomainSuffix(value) => {
+                !value.is_empty()
+                    && value.len() <= 253
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')
+                    })
+            }
+            TunRuleTarget::IpCidr(value) => {
+                value.split_once('/').is_some_and(|(ip, bits)| {
                     match (ip.parse::<std::net::IpAddr>(), bits.parse::<u8>()) {
                         (Ok(std::net::IpAddr::V4(_)), Ok(bits)) => bits <= 32,
                         (Ok(std::net::IpAddr::V6(_)), Ok(bits)) => bits <= 128,
                         _ => false,
                     }
-                }),
-            };
+                })
+            }
+        };
         target
-            && self.applications.len() <= 32
+            && self.applications.len() + self.process_names.len() <= 32
             && self.applications.iter().all(|path| {
-                path.starts_with('/') && path.len() <= 4096 && !path.chars().any(char::is_control)
+                (path.starts_with('/')
+                    || path.starts_with(r"\\")
+                    || path.as_bytes().get(..3).is_some_and(|prefix| {
+                        prefix[0].is_ascii_alphabetic()
+                            && prefix[1] == b':'
+                            && matches!(prefix[2], b'/' | b'\\')
+                    }))
+                    && path.len() <= 4096
+                    && !path.chars().any(char::is_control)
+            })
+            && self.process_names.iter().all(|name| {
+                !name.is_empty()
+                    && name.len() <= 255
+                    && !name.contains(['/', '\\'])
+                    && !name.chars().any(char::is_control)
             })
     }
+}
+
+fn is_default_lan_direct(value: &bool) -> bool {
+    *value
+}
+
+fn default_lan_direct() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunRequest {
     pub socks_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_password: Option<String>,
     pub upstream: std::net::Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<TunRule>>,
+    /// The "LAN direct" switch: when off, private networks are captured by
+    /// TUN and handled by the rules/policy instead of being excluded.
+    // v1 helpers always exclude LAN and reject unknown fields.
+    #[serde(
+        default = "default_lan_direct",
+        skip_serializing_if = "is_default_lan_direct"
+    )]
+    pub lan_direct: bool,
 }
 
 impl TunRequest {
+    /// Read-only checks for the calling app. Repeat them at lease creation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn check_installation(&self) -> Result<(), PlatformError> {
+        if !provisioned() {
+            return Err(PlatformError::PermissionDenied(
+                "请由管理员部署 TUN helper 与专用内核".into(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        validate_apple_install()?;
+        if (self.rules.is_some() || !self.lan_direct) && !helper_compatible(self.rules.is_some()) {
+            return Err(PlatformError::Unsupported(
+                "请更新 TUN helper 以使用规则分流或关闭局域网直连",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), PlatformError> {
+        self.validate_for(RULE_ROUTING_SUPPORTED)
+    }
+
+    fn validate_for(&self, supports_rules: bool) -> Result<(), PlatformError> {
         if self.socks_port < 1024
             || self.upstream.is_unspecified()
             || self.upstream.is_multicast()
@@ -333,16 +491,22 @@ impl TunRequest {
                 "TUN 需要有效的 IPv4 节点和本机 SOCKS 端口".into(),
             ));
         }
+        match (&self.rules, &self.bridge_password) {
+            (None, None) => {}
+            (Some(_), Some(password))
+                if password.len() == 32 && password.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+            _ => return Err(PlatformError::InvalidState("TUN 规则入口凭据无效".into())),
+        }
         if let Some(rules) = &self.rules {
-            if !RULE_ROUTING_SUPPORTED {
+            if !supports_rules {
                 return Err(PlatformError::Unsupported("此平台的 TUN 暂只支持全局代理"));
             }
-            if rules.len() > 256
+            if rules.len() > MAX_RULES
                 || rules.iter().any(|rule| !rule.valid())
                 || serde_json::to_vec(self)
                     .map_err(std::io::Error::other)?
                     .len() as u64
-                    >= MAX_REQUEST_BYTES
+                    > MAX_REQUEST_BYTES
             {
                 return Err(PlatformError::InvalidState(
                     "TUN 规则无效或超出大小限制".into(),
@@ -376,6 +540,13 @@ pub fn trusted_executable(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether this platform has a TUN implementation that can ever be provisioned.
+/// Even when false for `provisioned()`, the desktop may offer the mode as
+/// unavailable with an explanation instead of hiding it entirely.
+pub fn supported() -> bool {
+    cfg!(any(windows, target_os = "macos", target_os = "linux"))
+}
+
 pub fn provisioned() -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     return trusted_executable(HELPER.as_ref()).is_ok()
@@ -386,13 +557,19 @@ pub fn provisioned() -> bool {
     false
 }
 
-#[cfg(target_os = "macos")]
-fn rule_helper_compatible() -> bool {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn helper_compatible(rules: bool) -> bool {
     std::process::Command::new(HELPER)
         .arg("tun-capabilities")
         .env_clear()
         .output()
-        .is_ok_and(|output| output.status.success() && output.stdout == b"tun-rules-v1\n")
+        .is_ok_and(|output| {
+            output.status.success()
+                && (output.stdout == format!("{RULE_CAPABILITY}\n").as_bytes()
+                    || (!rules
+                        && (output.stdout == b"tun-rules-v2\n"
+                            || output.stdout == format!("{GLOBAL_CAPABILITY}\n").as_bytes())))
+        })
 }
 
 #[derive(Debug)]
@@ -429,19 +606,7 @@ impl TunLease {
             use std::io::{BufRead, BufReader, Read, Write};
             use std::process::{Command, Stdio};
             use std::time::Duration;
-            if !provisioned() {
-                return Err(PlatformError::PermissionDenied(
-                    "请由管理员部署 TUN helper 与专用内核".into(),
-                ));
-            }
-            #[cfg(target_os = "macos")]
-            validate_apple_install()?;
-            #[cfg(target_os = "macos")]
-            if request.rules.is_some() && !rule_helper_compatible() {
-                return Err(PlatformError::Unsupported(
-                    "请更新已部署的 TUN helper 以启用规则分流",
-                ));
-            }
+            request.check_installation()?;
             let mut child = Command::new("/usr/bin/sudo")
                 .args(["-n", "--", HELPER, "tun-stdio"])
                 .stdin(Stdio::piped())

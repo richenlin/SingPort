@@ -1,4 +1,4 @@
-//! `sing-box check` / `xray -test` / `mihomo -t`.
+//! `sing-box check`.
 //!
 //! The emitters validate structure; this validates *meaning* with the actual
 //! kernel. It runs before we hand the config to `run`, so a config the kernel
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use v2rayr_domain::CoreKind;
+use singport_domain::CoreKind;
 
 use crate::EngineError;
 
@@ -24,37 +24,15 @@ pub async fn check_config(
     config: &Path,
     data_dir: &Path,
 ) -> Result<CheckOutcome, EngineError> {
-    check_config_with_assets(kind, program, config, data_dir, None).await
-}
-
-pub async fn check_config_with_assets(
-    kind: CoreKind,
-    program: &Path,
-    config: &Path,
-    data_dir: &Path,
-    xray_assets: Option<&Path>,
-) -> Result<CheckOutcome, EngineError> {
     let program: PathBuf = program.to_path_buf();
     let config: PathBuf = config.to_path_buf();
     let data_dir: PathBuf = data_dir.to_path_buf();
-    let xray_assets = xray_assets.map(Path::to_path_buf);
     let task = tokio::task::spawn_blocking(move || {
         let mut command = Command::new(&program);
         match kind {
             CoreKind::SingBox => {
                 command.arg("check").arg("-c").arg(&config);
                 command.arg("-D").arg(&data_dir);
-            }
-            CoreKind::Xray => {
-                command.arg("-test").arg("-c").arg(&config);
-                if let Some(assets) = xray_assets {
-                    command.env("XRAY_LOCATION_ASSET", assets);
-                }
-            }
-            CoreKind::Mihomo => {
-                command.arg("-t");
-                command.arg("-d").arg(&data_dir);
-                command.arg("-f").arg(&config);
             }
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -88,6 +66,10 @@ pub fn explain(output: &str) -> Option<&'static str> {
     let lower = output.to_ascii_lowercase();
     let patterns: &[(&str, &str)] = &[
         (
+            "cronet: library not found",
+            "Naive 缺少 Cronet 运行库。请修复安装或重新下载与当前内核匹配的完整发行包。",
+        ),
+        (
             "address already in use",
             "端口已被其它进程占用，请换端口或关闭占用它的程序",
         ),
@@ -105,11 +87,11 @@ pub fn explain(output: &str) -> Option<&'static str> {
         ),
         (
             "unknown field",
-            "该内核不支持这个字段；切换内核或升级内核版本",
+            "该内核不支持这个字段；升级内核版本或更换节点",
         ),
         (
             "unknown transport",
-            "该内核不支持这个传输方式；VLESS + xhttp/mkcp 需要 Xray",
+            "该内核不支持这个传输方式；请更换节点或传输方式",
         ),
         (
             "failed to load rule-set",
