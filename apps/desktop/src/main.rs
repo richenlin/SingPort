@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    v2rayr_desktop::run()
+    singport_desktop::run()
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "v2rayR",
-  "identifier": "com.v2rayr.client",
+  "productName": "Singport",
+  "identifier": "app.singport.client",
   "build": {
     "devUrl": "http://localhost:1420",
     "frontendDist": "../../ui/dist"
@@ -11,7 +11,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "v2rayR",
+        "title": "Singport",
         "width": 860,
         "height": 640,
         "minWidth": 860,
@@ -36,14 +36,13 @@
       "icons/128x128.png",
       "icons/icon.icns"
     ],
-    "externalBin": ["embedded-cores/v2rayr-core-sing-box", "embedded-cores/v2rayr-core-xray"],
+    "externalBin": ["embedded-cores/singport-core-sing-box"],
     "resources": {
       "../../resources/rules/*": "_up_/_up_/resources/rules/",
-      "embedded-cores/xray-assets/": "xray-assets/",
       "embedded-cores/licenses/": "core-licenses/"
     },
     "category": "Utility",
-    "shortDescription": "Proxy client for sing-box and Xray",
-    "longDescription": "v2rayR is a desktop proxy client: manage nodes and subscriptions, test latency, and run sing-box, Xray or mihomo with a typed configuration builder."
+    "shortDescription": "Proxy client for sing-box",
+    "longDescription": "Singport is a desktop proxy client: manage nodes and subscriptions, test latency, and run sing-box with a typed configuration builder."
   }
 }

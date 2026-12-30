@@ -1,25 +1,27 @@
 //! Tauri shell.
 //!
-//! Intentionally thin: every command is a three-line adapter over `v2rayr-app`,
+//! Intentionally thin: every command is a three-line adapter over `singport-app`,
 //! and the UI talks to nothing else. That keeps the desktop build testable in
 //! CI without a display server and means the CLI and the GUI cannot drift.
 
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use singport_app::{
+    App, AppOptions, ConnectionRequest, ImportRequest, Settings, SubscriptionQuota,
+};
+use singport_ipc::{Problem, SessionRequest, SettingsPatch};
+use singport_platform::{AppPaths, InstanceGuard, InstanceOutcome, acquire_single_instance};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
-use tokio::sync::Notify;
-use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_updater::UpdaterExt;
+use tokio::sync::Notify;
 use uuid::Uuid;
-use v2rayr_app::{App, AppOptions, ConnectionRequest, ImportRequest, Settings, SubscriptionQuota};
-use v2rayr_ipc::{Problem, SessionRequest, SettingsPatch};
-use v2rayr_platform::{AppPaths, InstanceGuard, InstanceOutcome, acquire_single_instance};
 
 struct Shell {
     app: Arc<App>,
@@ -57,7 +59,7 @@ struct TauriEvents {
     handle: AppHandle,
 }
 
-impl v2rayr_app::EventSink for TauriEvents {
+impl singport_app::EventSink for TauriEvents {
     fn emit(&self, name: &str, payload: Value) {
         let _ = self.handle.emit(name, payload);
     }
@@ -68,9 +70,13 @@ fn app_snapshot(handle: AppHandle) -> Result<Value, Problem> {
     if let Some(failure) = handle.try_state::<StartupFailure>() {
         return Err(failure.problem.clone());
     }
-    let state = handle.try_state::<Shell>()
+    let state = handle
+        .try_state::<Shell>()
         .ok_or_else(|| Problem::storage("应用尚未完成初始化"))?;
-    state.app.snapshot().map(|snapshot| serde_json::to_value(snapshot).unwrap_or(Value::Null))
+    state
+        .app
+        .snapshot()
+        .map(|snapshot| serde_json::to_value(snapshot).unwrap_or(Value::Null))
 }
 
 #[tauri::command]
@@ -83,12 +89,18 @@ async fn session_connect(
     state: State<'_, Shell>,
     request: SessionRequest,
 ) -> Result<Value, Problem> {
+    let mode = request
+        .mode
+        .unwrap_or(singport_ipc::TakeoverMode::SystemProxy);
     let request = ConnectionRequest {
         profile_id: request.profile_id.ok_or_else(|| {
             Problem::new("not_connected", false).with_detail("还没有选择节点；请先在节点页挑选一个")
         })?,
-        mode: request.mode.unwrap_or(v2rayr_ipc::TakeoverMode::SystemProxy),
-        policy: request.policy.unwrap_or(v2rayr_ipc::RoutingPolicy::Rule),
+        mode,
+        policy: request
+            .policy
+            .unwrap_or_else(|| state.app.selected_policy(mode)),
+        allow_tun_global_fallback: request.allow_tun_global_fallback.unwrap_or(false),
     };
     let snapshot = state.app.connect(request).await?;
     Ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
@@ -114,7 +126,7 @@ async fn session_switch(state: State<'_, Shell>, profile_id: Uuid) -> Result<Val
 #[tauri::command]
 async fn session_set_policy(
     state: State<'_, Shell>,
-    policy: v2rayr_ipc::RoutingPolicy,
+    policy: singport_ipc::RoutingPolicy,
 ) -> Result<Value, Problem> {
     let snapshot = state.app.set_policy(policy).await?;
     Ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
@@ -123,7 +135,7 @@ async fn session_set_policy(
 #[tauri::command]
 async fn session_set_mode(
     state: State<'_, Shell>,
-    mode: v2rayr_ipc::TakeoverMode,
+    mode: singport_ipc::TakeoverMode,
 ) -> Result<Value, Problem> {
     let snapshot = state.app.set_mode(mode).await?;
     Ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
@@ -222,65 +234,121 @@ fn subscription_remove(state: State<'_, Shell>, id: Uuid) -> Result<(), Problem>
 }
 
 #[tauri::command]
-fn subscription_set_enabled(state: State<'_, Shell>, id: Uuid, enabled: bool) -> Result<(), Problem> {
+fn subscription_set_enabled(
+    state: State<'_, Shell>,
+    id: Uuid,
+    enabled: bool,
+) -> Result<(), Problem> {
     state.app.set_subscription_enabled(id, enabled)
 }
 
 #[tauri::command]
 async fn backup_export(handle: AppHandle, state: State<'_, Shell>) -> Result<bool, Problem> {
-    let Some(path) = handle.dialog().file().add_filter("v2rayR backup", &["json"])
-        .set_file_name("v2rayr-backup.json").blocking_save_file() else { return Ok(false) };
-    let path = path.into_path().map_err(|_| Problem::config("请选择本地文件"))?;
+    let Some(path) = handle
+        .dialog()
+        .file()
+        .add_filter("Singport backup", &["json"])
+        .set_file_name("singport-backup.json")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| Problem::config("请选择本地文件"))?;
     state.app.export_portable_backup()?.write_new(&path)?;
     Ok(true)
 }
 
 #[tauri::command]
 async fn backup_preview(handle: AppHandle) -> Result<Option<Value>, Problem> {
-    let Some(path) = handle.dialog().file().add_filter("v2rayR backup", &["json"])
-        .blocking_pick_file() else { return Ok(None) };
-    let path = path.into_path().map_err(|_| Problem::config("请选择本地文件"))?;
-    let backup = v2rayr_app::backup::PortableBackup::read(&path)?;
+    let Some(path) = handle
+        .dialog()
+        .file()
+        .add_filter("Singport backup", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| Problem::config("请选择本地文件"))?;
+    let backup = singport_app::backup::PortableBackup::read(&path)?;
     Ok(Some(json!({"summary":backup.summary(),"content":backup})))
 }
 
 #[tauri::command]
 async fn backup_apply(state: State<'_, Shell>, content: Value) -> Result<usize, Problem> {
     let bytes = serde_json::to_vec(&content).map_err(|_| Problem::config("无效备份"))?;
-    let backup = v2rayr_app::backup::PortableBackup::decode(&bytes)?;
+    let backup = singport_app::backup::PortableBackup::decode(&bytes)?;
     state.app.import_portable_backup(backup).await
 }
 
 #[tauri::command]
-async fn backup_webdav_read(url: String, username: Option<String>, password: Option<String>) -> Result<Value, Problem> {
-    let (backup, _) = v2rayr_app::backup::PortableBackup::webdav_get(
-        &url, username.as_deref().zip(password.as_deref()),
-    ).await?;
+async fn backup_webdav_read(
+    url: String,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<Value, Problem> {
+    let (backup, _) = singport_app::backup::PortableBackup::webdav_get(
+        &url,
+        username.as_deref().zip(password.as_deref()),
+    )
+    .await?;
     Ok(json!({"summary":backup.summary(),"content":backup}))
 }
 
 #[tauri::command]
-async fn backup_webdav_create(state: State<'_, Shell>, url: String, username: Option<String>, password: Option<String>) -> Result<(), Problem> {
-    state.app.export_portable_backup()?.webdav_put(
-        &url, username.as_deref().zip(password.as_deref()), None,
-    ).await
+async fn backup_webdav_create(
+    state: State<'_, Shell>,
+    url: String,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<(), Problem> {
+    state
+        .app
+        .export_portable_backup()?
+        .webdav_put(&url, username.as_deref().zip(password.as_deref()), None)
+        .await
 }
 
 fn updates_configured(handle: &AppHandle) -> bool {
-    handle.config().plugins.0.get("updater").is_some_and(|config| {
-        config.get("requireSignedVersion").and_then(Value::as_bool) == Some(true)
-        && config.get("pubkey").and_then(Value::as_str).is_some_and(|key| !key.trim().is_empty())
-            && config.get("endpoints").and_then(Value::as_array).is_some_and(|endpoints| !endpoints.is_empty())
-    }) && (!cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_some())
+    handle
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .is_some_and(|config| {
+            config.get("requireSignedVersion").and_then(Value::as_bool) == Some(true)
+                && config
+                    .get("pubkey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| !key.trim().is_empty())
+                && config
+                    .get("endpoints")
+                    .and_then(Value::as_array)
+                    .is_some_and(|endpoints| !endpoints.is_empty())
+        })
+        && (!cfg!(target_os = "linux") || std::env::var_os("APPIMAGE").is_some())
 }
 
 fn update_error() -> Problem {
-    Problem::new("app_update_failed", true).with_detail("应用更新失败：请检查网络、安装包格式或签名")
+    Problem::new("app_update_failed", true)
+        .with_detail("应用更新失败：请检查网络、安装包格式或签名")
 }
 
-async fn find_app_update(handle: &AppHandle) -> Result<Option<tauri_plugin_updater::Update>, Problem> {
-    if !updates_configured(handle) { return Ok(None); }
-    handle.updater().map_err(|_| update_error())?.check().await.map_err(|_| update_error())
+async fn find_app_update(
+    handle: &AppHandle,
+) -> Result<Option<tauri_plugin_updater::Update>, Problem> {
+    if !updates_configured(handle) {
+        return Ok(None);
+    }
+    handle
+        .updater()
+        .map_err(|_| update_error())?
+        .check()
+        .await
+        .map_err(|_| update_error())
 }
 
 #[tauri::command]
@@ -294,24 +362,45 @@ async fn app_check_update(handle: AppHandle) -> Result<Option<String>, Problem> 
 }
 
 #[tauri::command]
-async fn app_install_update(handle: AppHandle, state: State<'_, Shell>, expected_version: String) -> Result<(), Problem> {
-    if state.updating.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+async fn app_install_update(
+    handle: AppHandle,
+    state: State<'_, Shell>,
+    expected_version: String,
+) -> Result<(), Problem> {
+    if state
+        .updating
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return Err(Problem::new("app_update_busy", true));
     }
     struct UpdateGuard<'a>(&'a AtomicBool);
     impl Drop for UpdateGuard<'_> {
-        fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
     let _guard = UpdateGuard(&state.updating);
-    let update = find_app_update(&handle).await?.filter(|update| update.version == expected_version)
-        .ok_or_else(|| Problem::new("app_update_changed", true).with_detail("可用版本已变更，请重新检查后再安装"))?;
-    let bytes = update.download(|_, _| {}, || {}).await.map_err(|_| update_error())?;
-    state.app.with_network_stopped(|| {
-        update.install(bytes).map_err(|_| update_error())?;
-        state.quit_stage.store(2, Ordering::Release);
-        handle.request_restart();
-        Ok(())
-    }).await
+    let update = find_app_update(&handle)
+        .await?
+        .filter(|update| update.version == expected_version)
+        .ok_or_else(|| {
+            Problem::new("app_update_changed", true)
+                .with_detail("可用版本已变更，请重新检查后再安装")
+        })?;
+    let bytes = update
+        .download(|_, _| {}, || {})
+        .await
+        .map_err(|_| update_error())?;
+    state
+        .app
+        .with_network_stopped(|| {
+            update.install(bytes).map_err(|_| update_error())?;
+            state.quit_stage.store(2, Ordering::Release);
+            handle.request_restart();
+            Ok(())
+        })
+        .await
 }
 
 #[tauri::command]
@@ -347,7 +436,7 @@ async fn cores_probe(state: State<'_, Shell>) -> Result<Value, Problem> {
 #[tauri::command]
 async fn cores_install(
     state: State<'_, Shell>,
-    kind: v2rayr_domain::CoreKind,
+    kind: singport_domain::CoreKind,
     url: Option<String>,
     sha256: Option<String>,
 ) -> Result<Value, Problem> {
@@ -362,13 +451,42 @@ fn rules_list(state: State<'_, Shell>) -> Result<Value, Problem> {
 }
 
 #[tauri::command]
-async fn rule_pick_applications(handle: AppHandle) -> Result<Vec<v2rayr_domain::RuleApplication>, Problem> {
+async fn rule_pick_applications(
+    handle: AppHandle,
+) -> Result<Vec<singport_domain::RuleApplication>, Problem> {
     let picker = handle.dialog().file();
     #[cfg(target_os = "macos")]
     let picker = picker.set_directory("/Applications");
-    let Some(path) = picker.blocking_pick_file() else { return Ok(Vec::new()) };
-    let path = path.into_path().map_err(|_| Problem::config("请选择本地应用"))?;
-    v2rayr_app::inspect_rule_applications(&path)
+    let Some(path) = picker.blocking_pick_file() else {
+        return Ok(Vec::new());
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| Problem::config("请选择本地应用"))?;
+    singport_app::inspect_rule_applications(&path)
+}
+
+#[tauri::command]
+async fn tun_deploy() -> Result<(), Problem> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let expected = env!("SINGPORT_TUN_BUNDLE").replace('|', "\n");
+            let bundle = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("windows-tun")))
+                .ok_or_else(|| Problem::config("无法定位免安装包的 TUN 组件"))?;
+            singport_platform::tun::windows::deploy_portable_bundle(&bundle, &expected).map_err(
+                |error| Problem::new("takeover_failed", false).with_detail(error.to_string()),
+            )
+        })
+        .await
+        .map_err(|error| Problem::internal(format!("部署 TUN 组件失败: {error}")))?
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Problem::config("当前平台不需要部署 TUN 组件"))
+    }
 }
 
 #[tauri::command]
@@ -377,9 +495,14 @@ fn rule_add(
     kind: String,
     value: String,
     action: String,
-    applications: Option<Vec<v2rayr_domain::RuleApplication>>,
+    applications: Option<Vec<singport_domain::RuleApplication>>,
 ) -> Result<Value, Problem> {
-    let rules = state.app.add_rule_for_applications(&kind, &value, &action, applications.as_deref().unwrap_or_default())?;
+    let rules = state.app.add_rule_for_applications(
+        &kind,
+        &value,
+        &action,
+        applications.as_deref().unwrap_or_default(),
+    )?;
     Ok(serde_json::to_value(rules).unwrap_or(Value::Null))
 }
 
@@ -390,9 +513,11 @@ fn rule_update(
     kind: String,
     value: String,
     action: String,
-    applications: Vec<v2rayr_domain::RuleApplication>,
+    applications: Vec<singport_domain::RuleApplication>,
 ) -> Result<Value, Problem> {
-    let rules = state.app.update_rule(id, &kind, &value, &action, &applications)?;
+    let rules = state
+        .app
+        .update_rule(id, &kind, &value, &action, &applications)?;
     Ok(serde_json::to_value(rules).unwrap_or(Value::Null))
 }
 
@@ -431,16 +556,22 @@ fn paths(state: State<'_, Shell>) -> Value {
 
 /// Entry point shared by `main.rs` and mobile targets.
 pub fn run() {
-    v2rayr_app::dispatch_core_guardian();
-    tracing::info!("starting v2rayR desktop");
+    singport_app::dispatch_core_guardian();
+    tracing::info!("starting Singport desktop");
+    // Started by the login entry: come up in the tray without a window, the
+    // same way "start minimized" does.
+    let background = std::env::args().skip(1).any(|arg| arg == "--background");
     let app_paths = AppPaths::discover().unwrap_or_else(|_| AppPaths::new("."));
 
     // One instance per user. A second launch raises the window that is already
     // open instead of starting a second kernel and a second proxy takeover.
-    let instance = match acquire_single_instance(&app_paths.runtime_dir().join("v2rayr.lock")) {
+    let instance = match acquire_single_instance(&app_paths.runtime_dir().join("singport.lock")) {
         Ok(InstanceOutcome::Primary(guard)) => Some(guard),
         Ok(InstanceOutcome::AlreadyRunning(pid)) => {
-            tracing::info!(pid, "another instance is running; asking it to come forward");
+            tracing::info!(
+                pid,
+                "another instance is running; asking it to come forward"
+            );
             activate_running_instance();
             return;
         }
@@ -460,31 +591,38 @@ pub fn run() {
     if context.config().plugins.0.contains_key("updater") {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
-    builder.setup(move |handle| {
+    builder
+        .setup(move |handle| {
             let app_paths = app_paths.clone();
             let events = Arc::new(TauriEvents {
                 handle: handle.handle().clone(),
             });
-            let mut options = AppOptions::new(env!("V2RAYR_VERSION")).with_events(events);
+            let mut options = AppOptions::new(env!("SINGPORT_VERSION"))
+                .with_events(events)
+                .with_core_guardian();
             if let Ok(executable) = std::env::current_exe()
                 && let Some(binaries) = executable.parent()
             {
-                let resources = handle.path().resource_dir()
-                    .unwrap_or_else(|_| binaries.join("../Resources"));
-                options = options.with_bundled_cores(
-                    binaries.to_path_buf(),
-                    resources.join("xray-assets"),
-                );
+                options = options.with_bundled_cores(binaries.to_path_buf());
             }
             let app = match App::open(app_paths, options) {
                 Ok(app) => app,
                 Err(problem) => {
-                    eprintln!("v2rayR 无法启动：{problem}");
-                    handle.manage(StartupFailure { problem, _instance: instance });
+                    eprintln!("Singport 无法启动：{problem}");
+                    handle.manage(StartupFailure {
+                        problem,
+                        _instance: instance,
+                    });
                     create_main(handle.handle(), true)?;
                     return Ok(());
                 }
             };
+
+            // The login entry must point at this executable: a portable copy
+            // or a moved folder self-repairs its registration here.
+            if let Err(problem) = app.sync_autostart() {
+                tracing::warn!(?problem, "launch-at-login registration failed");
+            }
 
             // Traffic pump: runs without the UI because it also persists totals
             // and notices a dead kernel. Once a second while someone is
@@ -497,9 +635,12 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     let _ = pump.poll_traffic().await;
-                    let watched = pump_handle.get_webview_window("main").is_some_and(|window| {
-                        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
-                    });
+                    let watched = pump_handle
+                        .get_webview_window("main")
+                        .is_some_and(|window| {
+                            window.is_visible().unwrap_or(false)
+                                && !window.is_minimized().unwrap_or(false)
+                        });
                     let interval = Duration::from_secs(if watched { 1 } else { 5 });
                     tokio::select! {
                         () = tokio::time::sleep(interval) => {}
@@ -508,14 +649,22 @@ pub fn run() {
                 }
             });
 
+            let pac_scheduler = Arc::clone(&app);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    if pac_scheduler.refresh_due_pac().await.is_err() {
+                        // Avoid hammering an unavailable source. A reconnect can retry sooner.
+                        tokio::time::sleep(Duration::from_secs(240)).await;
+                    }
+                }
+            });
+
             let scheduler = Arc::clone(&app);
             tauri::async_runtime::spawn(async move {
-                if !scheduler.settings().subscription.update_on_start {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                }
                 loop {
-                    let _ = scheduler.refresh_due_subscriptions().await;
                     tokio::time::sleep(Duration::from_secs(60)).await;
+                    let _ = scheduler.refresh_due_subscriptions().await;
                 }
             });
 
@@ -539,7 +688,10 @@ pub fn run() {
                         text: clipboard,
                         subscription_id: None,
                     }) {
-                        Ok(summary) => tracing::info!(added = summary.report.added.len(), "imported from command line"),
+                        Ok(summary) => tracing::info!(
+                            added = summary.report.added.len(),
+                            "imported from command line"
+                        ),
                         Err(problem) => tracing::warn!(?problem, "command-line import failed"),
                     }
                 });
@@ -564,10 +716,12 @@ pub fn run() {
                 _instance: instance,
             });
             // A silent start to the tray never builds a webview; the first
-            // "show" creates it.
-            if startup.start_minimized && startup.show_tray_icon {
+            // "show" creates it. The login entry (`--background`) uses the same
+            // path, so boot never pops a window.
+            let silent = background || startup.start_minimized;
+            if silent && startup.show_tray_icon {
                 park_shell(handle.handle());
-            } else if startup.start_minimized {
+            } else if silent {
                 create_main(handle.handle(), false)?.minimize()?;
             } else {
                 create_main(handle.handle(), true)?;
@@ -579,22 +733,17 @@ pub fn run() {
                         tracing::info!("connect-on-launch: no remembered node");
                         return;
                     };
-                    let mode = app_for_launch
-                        .remembered_mode()
-                        .as_deref()
-                        .map(|mode| match mode {
-                            "pac" => v2rayr_ipc::TakeoverMode::SystemProxy,
-                            "tun" => v2rayr_ipc::TakeoverMode::Tun,
-                            "manual" => v2rayr_ipc::TakeoverMode::Manual,
-                            _ => v2rayr_ipc::TakeoverMode::SystemProxy,
-                        })
-                        .unwrap_or(v2rayr_ipc::TakeoverMode::SystemProxy);
-                    let policy = app_for_launch.settings().policy();
+                    let Ok(snapshot) = app_for_launch.snapshot() else {
+                        return;
+                    };
+                    let mode = snapshot.connection.mode;
+                    let policy = app_for_launch.selected_policy(mode);
                     if let Err(problem) = app_for_launch
                         .connect(ConnectionRequest {
                             profile_id,
                             mode,
                             policy,
+                            allow_tun_global_fallback: false,
                         })
                         .await
                     {
@@ -611,13 +760,18 @@ pub fn run() {
                 && shell.app.settings().startup.close_to_tray
                 && window.app_handle().tray_by_id("main").is_some()
             {
-                if let (Ok(position), Ok(size), Ok(scale)) =
-                    (window.outer_position(), window.inner_size(), window.scale_factor())
-                {
+                if let (Ok(position), Ok(size), Ok(scale)) = (
+                    window.outer_position(),
+                    window.inner_size(),
+                    window.scale_factor(),
+                ) {
                     let position = position.to_logical::<f64>(scale);
                     let size = size.to_logical::<f64>(scale);
                     *shell.window_state.lock().expect("window state") = Some(MainWindowState {
-                        x: position.x, y: position.y, width: size.width, height: size.height,
+                        x: position.x,
+                        y: position.y,
+                        width: size.width,
+                        height: size.height,
                         maximized: window.is_maximized().unwrap_or(false),
                     });
                 }
@@ -665,6 +819,7 @@ pub fn run() {
             cores_install,
             rules_list,
             rule_pick_applications,
+            tun_deploy,
             rule_add,
             rule_update,
             rule_set_enabled,
@@ -673,10 +828,14 @@ pub fn run() {
             paths,
         ])
         .build(context)
-        .expect("error while building v2rayR")
+        .expect("error while building Singport")
         .run(|handle, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = event {
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = event
+            {
                 show_main(handle);
                 return;
             }
@@ -686,10 +845,18 @@ pub fn run() {
                     api.prevent_exit();
                     return;
                 }
-                let Some(shell) = handle.try_state::<Shell>() else { return };
-                if shell.quit_stage.load(Ordering::Acquire) == 2 { return; }
+                let Some(shell) = handle.try_state::<Shell>() else {
+                    return;
+                };
+                if shell.quit_stage.load(Ordering::Acquire) == 2 {
+                    return;
+                }
                 api.prevent_exit();
-                if shell.quit_stage.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                if shell
+                    .quit_stage
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
                     return;
                 }
                 let app = Arc::clone(&shell.app);
@@ -701,17 +868,20 @@ pub fn run() {
                         tauri::async_runtime::block_on(app.disconnect())
                     });
                     match tokio::time::timeout(Duration::from_secs(10), cleanup).await {
-                        Ok(Ok(Ok(_))) => {},
-                        result => tracing::warn!(?result, "exit cleanup delegated to core guardian"),
+                        Ok(Ok(Ok(_))) => {}
+                        result => {
+                            tracing::warn!(?result, "exit cleanup delegated to core guardian")
+                        }
                     }
-                    let Some(shell) = handle.try_state::<Shell>() else { return };
+                    let Some(shell) = handle.try_state::<Shell>() else {
+                        return;
+                    };
                     shell.quit_stage.store(2, Ordering::Release);
                     handle.exit(0);
                 });
             }
         });
 }
-
 
 /// Bring the already-running window to the front.
 ///
@@ -723,25 +893,46 @@ fn activate_running_instance() {
     {
         let _ = std::process::Command::new("/usr/bin/osascript")
             .args([
-                "-e", "tell application \"v2rayR\" to reopen",
-                "-e", "tell application \"v2rayR\" to activate",
+                "-e",
+                "tell application \"Singport\" to reopen",
+                "-e",
+                "tell application \"Singport\" to activate",
             ])
             .status();
     }
 }
 
-/// Collect share links / `v2rayr://import/<base64>` arguments.
+/// Collect share links / `singport://import/<base64>` arguments.
 fn pending_imports() -> String {
     std::env::args()
         .skip(1)
         .filter_map(|arg| {
-            if let Some(rest) = arg.strip_prefix("v2rayr://import/") {
-                return v2rayr_domain::base64::decode_str(rest).or(Some(rest.to_owned()));
+            if let Some(rest) = arg
+                .strip_prefix("singport://import/")
+                .or_else(|| arg.strip_prefix("v2rayr://import/"))
+            {
+                return singport_domain::base64::decode_str(rest).or(Some(rest.to_owned()));
             }
             let scheme = arg.split_once("://").map(|(scheme, _)| scheme)?;
             let known = [
-                "vless", "vmess", "trojan", "trojan-go", "ss", "shadowsocks", "socks", "socks5",
-                "hysteria2", "hy2", "tuic", "wireguard", "wg", "anytls", "naive+https", "naive+quic",
+                "vless",
+                "vmess",
+                "trojan",
+                "trojan-go",
+                "ss",
+                "shadowsocks",
+                "socks",
+                "socks4",
+                "socks5",
+                "hysteria2",
+                "hy2",
+                "tuic",
+                "wireguard",
+                "wg",
+                "anytls",
+                "naive",
+                "naive+https",
+                "naive+quic",
             ];
             known.contains(&scheme).then_some(arg)
         })
@@ -754,7 +945,7 @@ fn install_tray(handle: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(handle, "show", "显示主窗口", true, None::<&str>)?;
     let connect = MenuItem::with_id(handle, "connect", "重新连接", true, None::<&str>)?;
     let disconnect = MenuItem::with_id(handle, "disconnect", "断开连接", true, None::<&str>)?;
-    let quit = MenuItem::with_id(handle, "quit", "退出 v2rayR", true, None::<&str>)?;
+    let quit = MenuItem::with_id(handle, "quit", "退出 Singport", true, None::<&str>)?;
     let menu = Menu::with_items(handle, &[&show, &connect, &disconnect, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main").menu(&menu);
@@ -770,26 +961,26 @@ fn install_tray(handle: &AppHandle) -> tauri::Result<()> {
                 let Some(shell) = handle.try_state::<Shell>() else {
                     return;
                 };
-                let Some(profile) = shell.app.snapshot().ok().and_then(|s| s.active_node.map(|n| n.id))
+                let snapshot = shell.app.snapshot().ok();
+                let Some(mode) = snapshot.as_ref().map(|s| s.connection.mode) else {
+                    return;
+                };
+                let Some(profile) = snapshot
+                    .and_then(|s| s.active_node.map(|n| n.id))
+                    .or_else(|| shell.app.last_profile_id())
                 else {
                     tracing::info!("tray connect: no node selected yet");
                     return;
                 };
                 let app = Arc::clone(&shell.app);
                 tauri::async_runtime::spawn(async move {
-                    let stored = app.remembered_mode().unwrap_or_default();
-                    let mode = match stored.as_str() {
-                        "pac" => v2rayr_ipc::TakeoverMode::SystemProxy,
-                        "tun" => v2rayr_ipc::TakeoverMode::Tun,
-                        "manual" => v2rayr_ipc::TakeoverMode::Manual,
-                        _ => v2rayr_ipc::TakeoverMode::SystemProxy,
-                    };
-                    let policy = app.settings().policy();
+                    let policy = app.selected_policy(mode);
                     let _ = app
                         .connect(ConnectionRequest {
                             profile_id: profile,
                             mode,
                             policy,
+                            allow_tun_global_fallback: false,
                         })
                         .await;
                 });
@@ -847,15 +1038,18 @@ fn create_main(handle: &AppHandle, reveal: bool) -> tauri::Result<tauri::Webview
         .find(|window| window.label == "main")
         .cloned()
         .ok_or(tauri::Error::WindowNotFound)?;
-    let saved = handle.try_state::<Shell>()
+    let saved = handle
+        .try_state::<Shell>()
         .and_then(|shell| *shell.window_state.lock().expect("window state"));
     if saved.is_some() {
         config.center = false;
     }
     let mut builder = WebviewWindowBuilder::from_config(handle, &config)?;
     if let Some(saved) = saved {
-        builder = builder.position(saved.x, saved.y)
-            .inner_size(saved.width, saved.height).maximized(saved.maximized);
+        builder = builder
+            .position(saved.x, saved.y)
+            .inner_size(saved.width, saved.height)
+            .maximized(saved.maximized);
     }
     if reveal {
         builder = builder.visible(false).on_page_load(|window, payload| {
@@ -900,6 +1094,6 @@ fn show_main(handle: &AppHandle) {
 
 /// Re-exported so `main.rs` and downstream tooling can name the types without
 /// depending on the app crate directly.
-pub use v2rayr_app::Settings as AppSettings;
+pub use singport_app::Settings as AppSettings;
 pub type ShellSettings = Settings;
 pub type ShellQuota = SubscriptionQuota;

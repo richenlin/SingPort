@@ -3,6 +3,7 @@
     "targets": ["msi", "nsis"],
     "icon": ["icons/icon.ico"],
     "resources": {
+      "embedded-cores/libcronet.dll": "libcronet.dll",
       "embedded-cores/windows-tun/": "windows-tun/"
     },
     "windows": {
