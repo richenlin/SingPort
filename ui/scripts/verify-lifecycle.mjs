@@ -397,6 +397,7 @@ for (const detail of ["节点证书不受信任", "节点认证失败", "UDP 节
     connection: { phase: "failed", mode: "manual", policy: "global", error: { code: "network_error", detail } },
   });
   assert.ok(failed.includes('class="status-error">' + detail + '</p>'));
+  assert.ok(failed.includes("connection.failedPreflight"));
   const connected = renderRouting("manual", "rule", {
     connection: { phase: "connected", mode: "manual", policy: "rule", nodeProbe: { status: "unavailable", detail } },
   });

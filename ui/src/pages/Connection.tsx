@@ -227,7 +227,7 @@ export function ConnectionPage() {
     phase === "failed" &&
     typeof issue !== "string" &&
     issue !== undefined &&
-    ["config_invalid", "core_missing", "unsupported_protocol", "invalid_value", "tun_rules_unsupported", "not_found"].includes(issue.code);
+    ["network_error", "config_invalid", "core_missing", "unsupported_protocol", "invalid_value", "tun_rules_unsupported", "not_found"].includes(issue.code);
   const headline =
     phase === "connected" && mode === "manual"
       ? t("connection.localOnly")
@@ -427,7 +427,7 @@ export function ConnectionPage() {
           <section className="panel" style={{ marginTop: 16 }}>
             <div className="panel-body">
               {connection.routingWarnings.map((warning) => (
-                <p className="field-hint" key={warning} style={{ color: "var(--warn)" }}>{warning}</p>
+                <p className="field-hint" key={warning} style={{ color: "var(--warn)" }}>{probeIssue && warning.endsWith(probeIssue) ? warning.slice(0, -probeIssue.length) : warning}</p>
               ))}
             </div>
           </section>
