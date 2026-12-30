@@ -11,7 +11,7 @@ apps/cli     ── 只做两件事：参数解析、把 App 的结果格式化�
 crates/ipc   ── 线上契约：DTO + Problem + 事件名 + 命令名常量
 crates/app   ── 唯一的编排层：会话状态机、串行操作、设置保存、订阅刷新、测速、导入
       │
-      ├── crates/config    SessionPlan → sing-box / Xray / mihomo 配置
+      ├── crates/config    SessionPlan → sing-box 配置
       ├── crates/domain    协议模型、分享链接、指纹、合并计划、订阅嗅探
       ├── crates/store     SQLite 仓储（节点/订阅/规则/流量/会话记忆）
       ├── crates/engine    内核进程、配置自检、Clash API、TCP 延迟、HTTP 抓取
@@ -43,23 +43,27 @@ Disconnected ──connect──► Connecting ──ok──► Connected ─�
 
 ## connect 的完整顺序
 
-1. `choose_core(profile, settings.core_override)`：显式指定优先，但必须在内核能力表里；
-   没有可用内核直接返回 `error.unsupported_protocol`，而不是启动后失败。
+1. `choose_core(profile)`：检查 sing-box 能否表达这个节点；不能表达直接返回
+   `error.unsupported_protocol`，而不是启动后失败。VLESS Encryption（仅已移除的
+   Xray 支持）在连接入口就被明确拒绝并说明原因。
 2. 内核可执行文件必须存在（`data/cores/<name>` 或 PATH），否则 `error.core_missing` 并带安装指引。
-3. **端口前置检查**：入站端口被占用 → `error.port_in_use`，能拿到占用者 PID 时写进 detail；
-   控制端口（10812，TUN 时 10813）与 Xray 的额外 HTTP 端口同样检查。绝不静默换端口。
-4. 接入方式分四种：系统代理、PAC（本机 10811 提供脚本，按域名绕行）、手动端口、TUN。
+3. 检查用户配置的入站、共享与转发端口。预检允许复用本会话即将释放的端口。辅助端口动态分配。
+4. 接入方式分三种：系统代理、手动端口、TUN；旧值 `pac` 在入口处归一为系统代理。
    TUN 需要特权 helper：helper 不存在时直接返回 `error.permission_denied` 并说明替代方案。
-5. 读取启用中的自定义规则，组装 `SessionPlan`，`config::emit` 产出配置 JSON。
-6. `write_atomic` 写 `run/<core>-config.json`（临时文件 + fsync + rename + 目录 fsync），保证内核永远读不到半个文件。
-7. `check_config` 用内核自己的校验命令（`sing-box check` / `xray -test` / `mihomo -t`）过一遍；
-   校验失败把内核输出的前几行拼进 `error.config_invalid`，**不启动**。
+5. 先选内核，再解析路由。`routing::compile` 把启用的规则编译成有序计划，做不到的组合在这里报错：
+   TUN + 全部直连直接拒绝；TUN 的规则预检（平台未开放、超过 256 条 / 128 KiB、含不支持的类型、
+   应用文件指纹变化）失败时返回 `tun_rules_unsupported`，只有请求里带了用户显式的同意才按全局运行并提示；
+   普通入口下带应用条件的规则按完整路径（`process_path`，普通 Win32 形式）或进程名
+   （`process_name`）下发，同一规则多个条件是「或」，不读取应用文件；旧 `process` 规则不下发，只在连接状态里提示。
+   然后组装 `SessionPlan`，`config::emit` 产出配置 JSON。
+6. 在运行目录生成临时配置，执行 `sing-box check`。预检失败清理临时文件，保留当前连接与配置。
+7. 通过后才停止原会话，将校验过的文件重命名为正式配置。含 LAN 或网关口令的配置在启动流程结束后删除。
 8. `KernelProcess::launch` + `wait_ready(inbound_port, 20s)`：轮询进程存活与端口可连，
    超时带上日志尾部；启动失败时补 `error.core_failed`。
 9. `SystemProxy::apply`：先 `capture` 每个网络服务的当前状态（含 auto proxy URL），逐服务写入后把快照
-   落盘到 `run/takeover.json`；任一服务写入失败就用刚捕获的快照回滚。PAC 与手动代理互斥：应用 PAC 时先关掉
-   manual 的三个槽，应用 manual 时先关掉 auto url；恢复时两者都按快照还原。失败 → 停内核 → 返回
-   `error.takeover_failed`。
+   落盘到 `run/takeover.json`；任一服务写入失败就用刚捕获的快照回滚。接管目标是固定的本地入口，
+   不下发 PAC，绕过列表为空，分流全部交给内核；应用手动代理前先关掉 auto url。平台层仍按快照逐字段还原
+   旧版本写下的 PAC 接管。失败 → 停内核 → 返回 `error.takeover_failed`。
 10. 记录会话记忆（上次节点、上次模式、最近使用时间），广播 `session://changed`。
 
 断开是反向流程：按快照恢复代理（只恢复自己改过的字段）→ 删除快照 → `SIGTERM` 内核（5s 宽限后 kill）→
@@ -67,25 +71,21 @@ Disconnected ──connect──► Connecting ──ok──► Connected ─�
 
 ## 选核与协议边界
 
-`crates/config/src/capability.rs` 是唯一的选核入口，规则按「显式指定 → 协议/传输硬约束 → sing-box 兜底」执行：
+sing-box 是唯一内核（2026-12-29 起 Xray 已移除）。`crates/config/src/capability.rs` 是唯一的
+能力入口，不支持的节点在连接前拒绝：
 
-- VLESS + `encryption=mlkem768x25519plus.*`（Xray 25.x 的 VLESS Encryption）→ 只能 Xray；
-  sing-box 不认识该字段，仍会启动失败。实测链路：Reality + `xtls-rprx-vision` + 0-RTT。
-- VLESS + xhttp / mKCP / QUIC → Xray；其余 VLESS/REALITY 默认 sing-box，可显式切 Xray。
+- VLESS + `encryption=…`（VLESS Encryption，仅已移除的 Xray 支持）→ 导入仍保留，连接时返回
+  `config_invalid`，说明该节点只有 Xray 支持、产品现在只用 sing-box，请换节点或协议。
+- VLESS + xhttp / mKCP / QUIC 传输 → 拒绝并点名传输方式（sing-box 没有这些传输）。
 - Hysteria2 / TUIC / AnyTLS / WireGuard / Shadowsocks 2022 → sing-box；naive 与 Chain 明确拒绝并说明原因。
-
-Cargo 无法在未装 geoip/geosite 的目录里启动 Xray：`xray -test` 会报 `failed to open geoip.dat`，
-应用会把该输出翻译成「规则集、证书或内核路径可能没准备好」，提示把 `geoip.dat`/`geosite.dat`
-与内核放同一目录，而不是丢一段原始栈。
 
 ## 端口约定
 
 | 用途 | 值 |
 | --- | --- |
 | 本地混合入站（socks+http） | `settings.inbound.mixedPort`，0 表示 10808 |
-| Xray 的 HTTP 入站 | 入站端口 + 1 |
-| 控制 API（sing-box/mihomo 为 Clash API；Xray 为 `metrics.listen` 的 expvar 端点） | 10812，TUN 时 10813 |
-| PAC 脚本服务 | 10811，被占用时顺延到下一个空闲端口并在日志与设置里说明 |
+| 控制 API（Clash API） | 从 10812 起分配，跳过已占用及预留端口 |
+| 探测入口 | 10812 起的下一个空闲端口，只监听回环；路由把它进入的连接全部送往节点 |
 | 测速 | 内核无关的 TCP 连接，无额外端口 |
 
 UI 展示的端口一律来自 `ConnectionState`，不自行推算；内核实际端口可能因设置改变而不同。
@@ -101,7 +101,7 @@ UI 展示的端口一律来自 `ConnectionState`，不自行推算；内核实�
 
 ## 错误模型
 
-- 内部 crate 用 `thiserror` 定义错误类型并映射到 `v2rayr_domain::ErrorCode`。
+- 内部 crate 用 `thiserror` 定义错误类型并映射到 `singport_domain::ErrorCode`。
 - 跨边界统一成 `Problem { code, key, detail, retryable }`（`crates/ipc/src/error.rs`）：
   `key` 是 `error.<code>`，前端查表拿本地化文案，`detail` 只放人类可读补充，不放堆栈。
 - `retryable` 只对网络、存储、端口占用、内核启动、接管失败这类瞬时问题为真；
@@ -115,8 +115,6 @@ UI 展示的端口一律来自 `ConnectionState`，不自行推算；内核实�
 - 每个内核的发射器各自负责「结构形状」，共享的语义（分流模式、私有网段、自定义规则顺序）在 plan 层统一。
 - 输出必须是**确定性的**：同样的输入产生逐字节相同的配置；测试里直接断言关键字段而不是整份 JSON，
   这样新增字段不会把测试全打红。
-- YAML 由 `crates/config/src/yaml.rs` 自己写（不引入 serde_yaml），规则：首键与 `- name:` 同行、
-  需要引号的标量按 YAML 规则加引号、空 `Option` 不输出。
 - 不可表达的能力在 `EmittedConfig.notes` 里说明（例如 FakeIP 需要 TUN、规则集缺失），
   这些 notes 会进日志，UI 不假装它们生效了。
 
@@ -140,28 +138,32 @@ UI 展示的端口一律来自 `ConnectionState`，不自行推算；内核实�
   销毁窗口触发的 `ExitRequested { code: None }` 在 `PARKED` 时被拒绝，真正的退出（托盘「退出」、更新重启）带 `code`。
 - **流量泵**：有可见窗口时 1 秒一次，否则 5 秒一次（内核计数是累计值，总量不受影响）；窗口打开时立即唤醒。
   每个会话持有一个 `TrafficProbe`（单个回环 HTTP 客户端，keep-alive），`/connections` 只解析总量并计数连接、
-  不把连接明细反序列化成 JSON 树；Xray 用 `metrics.listen` 的 `/debug/vars`，不再每秒派生 `xray api` 子进程。
-  不支持 `metrics.listen` 的旧版 Xray 仍能连接，只是没有流量数据（日志里记一次警告）。
+  不把连接明细反序列化成 JSON 树。
 - **SQLite**：每个 tick 一个事务，零流量的 tick 不写库，过期样本每分钟清理一次。
 - **内核日志**：默认级别 `warn`（`info` 会逐连接记日志）；启动内核前日志超过 4 MiB 就轮转为 `<name>.log.1`。
 - **guardian** 进程用阻塞等待（stdin 租约 + 子进程退出各一个线程），会话期间不产生定时唤醒。
 
 ## 安全边界
 
-- 节点密钥不进入 `NodeView`，日志里只出现脱敏后的 URL（`https://***@host`）。
+- 节点密钥不进入 `NodeView`；网络错误只保留主机名，日志、数据库与界面里不出现 URL 的路径、查询参数或用户信息。
 - SQLite 里的凭据载荷经 `Sealer` 处理：默认实现是带前缀的 base64（防日志/截图泄漏），
   `sealed-payloads` feature 打开后是 AES-256-GCM + 0600 密钥文件。威胁模型写得很明确：不防能读你文件的本地攻击者。
-- helper 的每个请求都要带 token（文件 0600、常量时间比较），不匹配直接退出 77；token 缺失即拒绝服务。
+- helper 的 JSON 协议每个请求都要带 token（文件 0600、常量时间比较），缺失或不匹配直接退出 77；TUN 通道由管理员的 sudo / UAC 策略与管道身份授权。
 - 默认只监听回环地址；开启「允许局域网设备接入」才绑定 `0.0.0.0`。
 
 ## 分流规则
 
-规则存在 SQLite（`rules` 表），`kind ∈ {domain, domain-suffix, ip-cidr, process, geoip, geosite}`，
+规则存在 SQLite（`rules` 表），`kind ∈ {domain, domain-suffix, ip-cidr, process, geo-ip, geo-site}`（`geoip` / `geosite` 作为别名接受），
 `action ∈ {proxy, direct, block}`。编辑走 `App::{rules, add_rule, set_rule_enabled, remove_rule}`，
 校验在 app 层完成（类型解析、trim 后非空、≤256 字符、无换行），非法输入返回 `error.invalid_value`。
 规则在**下次 connect** 时被读进 `SessionPlan.rules`，因此保存规则不会打断正在运行的会话。
 
-发射器把规则排在私有网段直连之后、规则集之前：自定义规则优先于内置分流，符合「用户显式写的优先」。
+规则在**下次 connect** 时编译。sing-box 的路由顺序是「嗅探 → `localhost` 内置解析 → 基础设施直连例外 →
+自定义规则 → PAC 分组 → 默认直连」：回环、链路本地和节点地址在规则与全局策略下固定直连，私网网段由
+「局域网直连」开关（`inbound.bypassLocal`，默认开）控制；例外在前，用户规则无法把这些网段送去代理。
+不注入 Geo 或广告等隐藏路由。带应用条件的规则在普通入口以 `process_path` 或 `process_name` 下发（应用更新不影响规则），
+在支持规则分流的 TUN 中由助手执行；`process` 类型已废弃，不下发，列表标记为不生效并在连接状态里提示；被例外遮蔽的代理/阻断 IP 规则同样在列表标记 `inactiveReason`。TUN 路由排除与内核例外共用 `singport_domain` 的网段表，私网段随「局域网直连」开关变化。
+探测入口和 TUN 规则模式专用的认证 SOCKS 入口直接送往节点。混合端口与 LAN 共享入口在节点内核执行同序规则。设计与实施记录见 [接入与分流统一设计方案](access-and-routing-design.md)。
 
 ## 内核安装
 
@@ -172,9 +174,9 @@ UI 展示的端口一律来自 `ConnectionState`，不自行推算；内核实�
 
 ## 单实例与托盘（桌面壳）
 
-- 单实例用 `run/v2rayr.lock`：文件里是 pid，第二次启动看到活着的 pid 就尝试激活已有窗口并退出；
+- 单实例用 `run/singport.lock`：文件里是 pid，第二次启动看到活着的 pid 就尝试激活已有窗口并退出；
   看到死 pid 就接管锁。测试覆盖「第二个实例看到第一个」和「陈旧锁被接管」两种情况。
 - 托盘菜单：显示主窗口 / 重新连接（沿用上次模式）/ 断开连接 / 退出。左键点击托盘图标显示窗口。
 - `startup.closeToTray = true` 时关闭窗口会销毁 webview、只留托盘，代理继续运行；`startup.startMinimized = true` 时启动不建窗口。
   macOS 上再次启动应用或点 Dock 图标会通过 `reopen` 重建窗口。
-- 命令行里的分享链接与 `v2rayr://import/<base64>` 会排队导入，导入结果在下一次 snapshot 里出现。
+- 命令行里的分享链接与 `singport://import/<base64>` 会排队导入，导入结果在下一次 snapshot 里出现。

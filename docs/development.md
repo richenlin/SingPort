@@ -35,9 +35,18 @@ pnpm build          # 类型检查 + 产物到 ui/dist
 
 ```bash
 bash scripts/package-desktop.sh
-# 当前平台的安装包和 SHA256SUMS 在仓库根目录 dist/
-# 只编译时：bash scripts/package-desktop.sh --no-bundle
+# 产物统一放在仓库根目录 dist/：安装包、测试用的程序本身和 SHA256SUMS
+# 只编译（不出安装包，仍把测试用的程序放进 dist/）：
+#   bash scripts/package-desktop.sh --no-bundle
+# 复用已经暂存好的内核、不重新下载：加 --no-stage
 ```
+
+全部编译产物（包括桌面壳）都在仓库根目录 `target/`，由根 `.cargo/config.toml` 统一指定；
+`dist/` 里是可直接运行或分发的文件：`singport-desktop`（桌面应用）、`singport-core-sing-box`（随包内核，放在桌面程序旁边）、
+`windows-tun/`（Windows TUN 助手组件，可在连接页点「安装 TUN 组件」经一次 UAC 授权部署到 Program Files）、`singport`（命令行客户端）、
+`core-licenses/`、安装包（打包构建时）和 `SHA256SUMS`。
+免安装版同样支持「登录时启动」：桌面程序每次启动会按当前路径核对并修正登录项（Windows 为当前用户 Run 项，
+macOS 为 LaunchAgent，Linux 为 XDG autostart），登录项带 `--background` 参数，启动后停在托盘、不弹窗。
 
 脚本自己构建前端。`tauri.conf.json` 里没有 `beforeBuildCommand`，因为 tauri-cli 执行该命令时的工作目录
 不确定，`../../ui` 会被解析到仓库外。合并到 `main` 时，CI 用同一脚本在 macOS、Windows、Linux 上打包。
@@ -50,17 +59,19 @@ bash scripts/package-desktop.sh
 2. 同一协议下 `localStorage` 可能直接抛 `SecurityError`，因此前端所有存储访问都走
    `ui/src/lib/storage.ts`，失败时退化为内存值。
 
-调试打包后的界面：应用启动时带 `V2RAYR_HOME=<临时目录>` 可以隔离真实配置；窗口截图用
-`screencapture -R x,y,w,h`，激活窗口用 `osascript -e 'tell application id "com.v2rayr.client" to activate'`。
+调试打包后的界面：应用启动时带 `SINGPORT_HOME=<临时目录>` 可以隔离真实配置；窗口截图用
+`screencapture -R x,y,w,h`，激活窗口用 `osascript -e 'tell application id "app.singport.client" to activate'`。
 
 ## 离线预览（ui/ 单独跑）
 
 `ui/src/lib/api.ts` 里有两个后端实现：
 
 - `tauriBackend`：真正 `invoke` 到桌面壳，只有在 `window.__TAURI_INTERNALS__` 存在时启用。
-- `mockBackend`：浏览器里模拟连接、订阅、测速、设置保存，数据存在 `localStorage` 的 `v2rayr.preview.v1`。
+- `mockBackend`：浏览器里模拟连接、订阅、测速、设置保存，数据存在 `localStorage` 的 `singport.preview.v1`。
 
 预览模式会在顶栏显示「浏览器预览 · 模拟数据」，设置页底部也有提示，避免把演示当成真实状态。
+预览里没有 helper，TUN 规则分流始终预检失败，用来演示「仍按全局连接」；地址后加 `?tunRules=0` 切换到不支持
+TUN 规则分流的平台形态（Windows 现状），此时 TUN 只提供全局代理。
 想恢复初始数据：设置 → 内核状态 → 「重置预览数据」，或在 devtools 里删掉那个 localStorage 键。
 
 ## 加一个协议
@@ -68,7 +79,7 @@ bash scripts/package-desktop.sh
 1. `crates/domain/src/model.rs`：`Protocol` 增加变体（`#[serde(tag = "kind")]`），实现 `kind()`、
    `requires_singbox()`、`Profile::validate` 里需要的约束。
 2. `crates/domain/src/sharelink/<proto>.rs`：解析；`crates/domain/src/sharelink/export.rs`：导出（能导出才加）。
-3. `crates/config/src/capability.rs`：哪些内核支持；`singbox.rs` / `xray.rs` / `mihomo.rs`：outbound 形状。
+3. `crates/config/src/capability.rs`：能不能运行；`singbox.rs`：outbound 形状。
 4. 测试：解析/导出往返、能力选择、发射结果里的关键字段。
 
 ## 加一个设置项
@@ -90,7 +101,7 @@ bash scripts/package-desktop.sh
 | 能力 | 落点 | 配套改动 |
 | --- | --- | --- |
 | 新订阅格式 | `crates/domain/src/<format>.rs` + `sniff_subscription` | `crates/engine/src/fetcher.rs` 转 `ImportPreview`；空导入必须报错 |
-| 新接入方式 | `v2rayr_platform::ProxyTarget` + `TakeoverMode` | `app/src/session.rs` 的 connect/disconnect 分支；UI 下拉与端口行 |
+| 新接入方式 | `singport_platform::ProxyTarget` + `TakeoverMode` | `app/src/session.rs` 的 connect/disconnect 分支；UI 下拉与端口行 |
 | 新内核/下载源 | `crates/engine/src/dist.rs` | 版本、平台 slug、SHA-256、解压命令行 |
 | 新设置项 | `crates/ipc/src/settings.rs` → `crates/app/src/settings.rs`（校验/迁移） | `CURRENT_SCHEMA` 提升；UI `Settings.tsx` 的 `Field` 与 i18n |
 | 新命令 | `crates/ipc/src/commands.rs` → `crates/app` 方法 → `apps/desktop` 适配 → `ui/src/lib/api.ts` | mock 后端也要实现，否则预览与真机行为分叉 |

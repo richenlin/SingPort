@@ -10,7 +10,7 @@
 |---|---|
 | 环境、构建、安装路径、基线、WinINet原生往返 | 第2–4节；首次安装按W21，暂不卸载 |
 | 外壳、节点、导入导出、协议/传输/TLS | 12.2–12.3 |
-| 连接、分流、DNS、PAC、LAN认证、Dokodemo | 12.4；OS专项第5–9节 |
+| 连接、分流、DNS、PAC、LAN认证、端口转发 | 12.4；OS专项第5–9节 |
 | 订阅、测速、流量、存储、长时性能、日志 | 12.5–12.6 |
 | 备份、WebDAV、core安装、应用更新、签名 | 12.7；安装/TUN第9节 |
 | 全部设置字段、CLI、本机历史重验、接口覆盖 | 12.8–12.11 |
@@ -19,7 +19,7 @@
 ## 1. 执行约定与范围
 
 - 使用可恢复快照的 Windows 11 x64 虚拟机或专用测试机、专用用户；普通用户运行桌面应用，安装/TUN 授权才提升权限。测试账户必须与采证账户相同；不要用另一个管理员账户的 HKCU 冒充应用用户配置。
-- 覆盖完整应用：原生外壳、节点/协议/传输/TLS、订阅、测速、连接/路由/DNS/PAC、LAN认证、Dokodemo、所有设置字段、流量/SQLite/日志、备份/WebDAV、core维护、应用更新、CLI，以及Windows安装/TUN、独立守护和故障恢复。
+- 覆盖完整应用：原生外壳、节点/协议/传输/TLS、订阅、测速、连接/路由/DNS/PAC、LAN认证、端口转发、所有设置字段、流量/SQLite/日志、备份/WebDAV、core维护、应用更新、CLI，以及Windows安装/TUN、独立守护和故障恢复。
 - 逐项给出 `PASS / FAIL / BLOCKED / NOT-RUN`。构建成功、模拟测试通过、端口能连上、界面显示“已连接”均不能代替真实转发和系统代理恢复证据。禁止把 Unix 专用测试运行出 `0 tests` 当通过。
 - 不调整防病毒、UAC 或系统策略以制造通过结果。节点/订阅凭据仅存于本地测试环境；证据对外移交前脱敏。
 - 先执行现有代码并保留失败证据；如修复，单独记录补丁、重建全部相关二进制、重跑失败项和受影响项。不得把前后两个版本的结果合成一次通过。
@@ -40,9 +40,9 @@ $ErrorActionPreference = 'Stop'
 $Repo = (Get-Location).Path
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $Evidence = Join-Path $Repo "test-results\windows-$Stamp"
-$TestRoot = Join-Path $env:LOCALAPPDATA "v2rayR-QA\$Stamp"
+$TestRoot = Join-Path $env:LOCALAPPDATA "Singport-QA\$Stamp"
 New-Item -ItemType Directory -Force $Evidence,$TestRoot | Out-Null
-$env:V2RAYR_HOME = $TestRoot
+$env:SINGPORT_HOME = $TestRoot
 Start-Transcript -Path (Join-Path $Evidence 'transcript.txt')
 git rev-parse HEAD
 git status --short
@@ -68,7 +68,7 @@ node ui/scripts/verify-lifecycle.mjs
 if ($LASTEXITCODE -ne 0) { throw 'UI lifecycle regression failed' }
 pnpm --dir ui build
 if ($LASTEXITCODE -ne 0) { throw 'UI build failed' }
-cargo build --locked -p v2rayr-cli
+cargo build --locked -p singport-cli
 if ($LASTEXITCODE -ne 0) { throw 'CLI build failed' }
 ```
 
@@ -78,20 +78,20 @@ if ($LASTEXITCODE -ne 0) { throw 'CLI build failed' }
 bash scripts/package-desktop.sh --config tauri.windows.conf.json
 ```
 
-失败时保存完整输出，不使用 macOS/Linux 的 embedded-cores。准备脚本会下载并校验 Windows 原生 sidecar、Xray 地理数据和 Windows TUN 组件。源码 workspace 测试与桌面 workspace 独立，必须分别构建。
+失败时保存完整输出，不使用 macOS/Linux 的 embedded-cores。准备脚本会下载并校验 Windows 原生 sidecar 和 Windows TUN 组件。源码 workspace 测试与桌面 workspace 独立，必须分别构建。
 
 将真实路径填入下列变量；不要默认安装器文件名就是运行程序名：
 
 ```powershell
-$CliExe = Join-Path $Repo 'target\debug\v2rayr.exe'
-$DesktopExe = 'C:\Program Files\v2rayR\v2rayr-desktop.exe' # 安装后查找并核实
+$CliExe = Join-Path $Repo 'target\debug\singport.exe'
+$DesktopExe = 'C:\Program Files\Singport\singport-desktop.exe' # 安装后查找并核实
 Test-Path $CliExe
 Test-Path $DesktopExe
 Get-FileHash -Algorithm SHA256 $CliExe,$DesktopExe
 Get-ChildItem dist | Select-Object Name,Length
 ```
 
-如果实际运行文件名不同，修改 `$DesktopExe`。记录安装包、应用、helper、sing-box、Xray 的 SHA-256 和版本。UI 显示必须为真实本地运行，不是浏览器 mock。
+如果实际运行文件名不同，修改 `$DesktopExe`。记录安装包、应用、helper、sing-box 的 SHA-256 和版本。UI 显示必须为真实本地运行，不是浏览器 mock。
 
 ## 3. 基线与证据工具
 
@@ -122,10 +122,10 @@ Get-DnsClientServerAddress | Export-Clixml (Join-Path $Evidence 'dns-before.xml'
 只在已备份的专用账户执行，期间会短暂把代理改为测试地址，不能同时运行其他接管工具：
 
 ```powershell
-$env:V2RAYR_TEST_WININET = '1'
-cargo test -p v2rayr-platform --locked real_wininet_round_trip -- --ignored --nocapture
+$env:SINGPORT_TEST_WININET = '1'
+cargo test -p singport-platform --locked real_wininet_round_trip -- --ignored --nocapture
 if ($LASTEXITCODE -ne 0) { throw 'Native WinINet round trip failed' }
-Remove-Item Env:V2RAYR_TEST_WININET
+Remove-Item Env:SINGPORT_TEST_WININET
 ```
 
 预期：真正运行 1 项，包含手动代理与 PAC 的写入/读回/恢复；四字段与基线一致。此测试未验证真实流量或守护交接。
@@ -134,7 +134,7 @@ Remove-Item Env:V2RAYR_TEST_WININET
 
 ## 5. 桌面正常路径
 
-从同一个已设置 `$env:V2RAYR_HOME` 的 PowerShell 启动：
+从同一个已设置 `$env:SINGPORT_HOME` 的 PowerShell 启动：
 
 ```powershell
 $DesktopProcess = Start-Process -FilePath $DesktopExe -PassThru
@@ -144,8 +144,8 @@ $DesktopProcess = Start-Process -FilePath $DesktopExe -PassThru
 |---|---|---|
 | W01 | 首次启动，导航全部页面；再启动同一 exe、同一数据目录 | 原生 WebView 正常渲染；单实例第二次激活已有窗口；无重复主应用。记录启动耗时与进程。 |
 | W02 | 导入真实分享链接、重复链接、无效链接；收藏、筛选；添加/更新/禁用测试订阅 | 数量和错误逐项准确；重复不增殖；失败不破坏原节点；重启后持久化。记录脱敏结果。 |
-| W03 | 手动接入，用 sing-box 与 Xray 分别连接并访问测试 URL | 每个 core 实际转发成功，系统代理保持基线。Xray HTTP 和 SOCKS 端口可能不同，必须从界面/配置核实。 |
-| W04 | 系统代理接入，全局策略，分别连接两个 core | WinINet 指向实际端口；真实系统代理客户端与显式代理请求都成功；journal 在 `run\takeover.json`；断开后四字段恢复、journal 删除、端口释放。 |
+| W03 | 手动接入，用 sing-box 连接并访问测试 URL | 内核实际转发成功，系统代理保持基线。HTTP 与 SOCKS 共用混合入站端口，从界面/配置核实。 |
+| W04 | 系统代理接入，全局策略 | WinINet 指向实际端口；真实系统代理客户端与显式代理请求都成功；journal 在 `run\takeover.json`；断开后四字段恢复、journal 删除、端口释放。 |
 | W05 | PAC 接入，测试匹配规则和直连规则 | PAC URL 可获取且脚本可解析；通过使用系统 PAC 的浏览器验证两类流量；不能用 curl 的显式代理测试代替 PAC 选择。断开恢复原 PAC/手动状态。CLI 当前没有 PAC mode，必须用桌面。 |
 | W06 | 保持连接，关闭窗口→托盘重开，重复 20 次 | 主应用/guardian/core 的 PID 与创建时间不变；网络不断；没有新的重复核心；节点页及搜索/筛选恢复；WebView2 可重建但不持续累积。关闭窗口不等于退出。 |
 | W07 | 设置本地端口草稿但不保存，关闭窗口重开；然后撤销；再保存非网络偏好并重启 | 草稿恢复且未偷偷应用；撤销回到已保存值；已保存偏好重启保留。测试账户/原生 WebView，不能以 mock 代替。 |
@@ -173,11 +173,11 @@ Windows必须先在无可用core的隔离配置中验证模式变化，保存前
 
 1. 主应用：路径为 `$DesktopExe`，命令行不含 `--internal-core-guardian`。
 2. guardian：同一应用 exe，命令行含 `--internal-core-guardian` 与本次 `$TestRoot\run\takeover.json`，父进程是主应用。
-3. core：sing-box 或 Xray，父进程是 guardian。PID 不能只凭名称认定；记录 PID、创建时间、路径、命令行和监听端口。`KernelProcess.pid()` 当前返回 guardian PID。
+3. core：sing-box（唯一内核），父进程是 guardian。PID 不能只凭名称认定；记录 PID、创建时间、路径、命令行和监听端口。`KernelProcess.pid()` 当前返回 guardian PID。
 
 ```powershell
 Get-CimInstance Win32_Process |
-    Where-Object { $_.Name -match 'v2ray|xray|sing-box' } |
+    Where-Object { $_.Name -match 'v2ray|sing-box' } |
     Format-List ProcessId,ParentProcessId,CreationDate,ExecutablePath,CommandLine
 ```
 
@@ -185,7 +185,7 @@ Get-CimInstance Win32_Process |
 
 | ID | 操作 | 必须观察的结果 |
 |---|---|---|
-| W10 | 分别在系统代理/PAC 模式连接，执行 `taskkill /PID $MainProcessId /F`，**不加 `/T`** | 只杀主应用；guardian 因租约 EOF 接手。20秒内 core/guardian 消失、端口释放、代理恢复、journal 删除；记录0/1/3/10/20秒证据及耗时。不能重开应用帮助恢复后再把结果算成守护成功。 |
+| W10 | 分别在系统代理/手动端口模式连接，执行 `taskkill /PID $MainProcessId /F`，**不加 `/T`** | 只杀主应用；guardian 因租约 EOF 接手。20秒内 core/guardian 消失、端口释放、代理恢复、journal 删除；记录0/1/3/10/20秒证据及耗时。不能重开应用帮助恢复后再把结果算成守护成功。 |
 | W11 | 只杀 core：`taskkill /PID $CoreProcessId /F` | guardian 返回退出状态；存活主应用报告错误并恢复代理，不停留假“已连接”；允许重试后重新连接。恢复与恢复失败两种状态应有明确区分。 |
 | W12 | 保持主应用和租约存活，只杀 guardian | 这是守护自身失效，不是父进程死亡路径；记录 core 是否遗留、主应用是否发现并恢复。Windows 无 Unix 信号清理钩子，不得预填“应自动恢复”。如留孤儿/失效代理，记 FAIL/已知缺口，按第11节恢复。 |
 | W13 | 测试副本中先保留损坏 journal，再通过 CLI `--home $TestRoot status` 启动恢复 | 仅用于恢复数据容错，不先接管真实代理。守护遇到不可解析记录应保留；应用启动对损坏 journal 的处理可能不同，分别记录，不把两者混同。禁止破坏本例唯一真实代理备份。 |
@@ -205,7 +205,7 @@ Get-CimInstance Win32_Process |
 
 ### W18：journal 被新会话替换
 
-先跑 `cargo test -p v2rayr-engine --locked retry_does_not_restore_replaced_journal -- --nocapture`。预期确实执行测试；这是适配器注入测试，不是真实注册表竞态证明。
+先跑 `cargo test -p singport-engine --locked retry_does_not_restore_replaced_journal -- --nocapture`。预期确实执行测试；这是适配器注入测试，不是真实注册表竞态证明。
 
 系统级重现需在测试分支为代理恢复适配器加可控制的“一次失败+屏障”，记录补丁与二进制摘要。步骤：旧会话EOF→首次恢复失败并暂停→新会话实际接管并替换journal→放行旧guardian重试。预期旧guardian不再调用恢复，新代理保持，新journal未删除；旧core仍须回收。另测core在等待恢复时自行退出。禁止仅写两个JSON文件就宣称覆盖了原生代理恢复；无法可靠注入则标BLOCKED，不用概率性快速点击代替。
 
@@ -272,8 +272,8 @@ W01–W11、W14、W17只是生命周期基本门槛，不能代表应用完整�
 7. 确认基线网络恢复、无本例残留进程/监听，最后再清理测试环境变量并结束记录：
 
 ```powershell
-Remove-Item Env:V2RAYR_HOME -ErrorAction SilentlyContinue
-Remove-Item Env:V2RAYR_TEST_WININET -ErrorAction SilentlyContinue
+Remove-Item Env:SINGPORT_HOME -ErrorAction SilentlyContinue
+Remove-Item Env:SINGPORT_TEST_WININET -ErrorAction SilentlyContinue
 Stop-Transcript
 ```
 
@@ -288,7 +288,7 @@ Stop-Transcript
 | 资源 | 必须准备的内容 |
 |---|---|
 | R-HTTP | 受控HTTP/HTTPS服务，支持固定正文下载、已知大小上传、延时、超时、重定向、4xx/5xx；保留请求与出口日志。 |
-| R-PROXY | 按12.3准备的真实协议服务；至少sing-box和Xray各一条可工作的链路，UDP专用回显服务、IPv6及域名测试资源。 |
+| R-PROXY | 按12.3准备的真实协议服务；至少一条 sing-box 可工作的链路，UDP专用回显服务、IPv6及域名测试资源。 |
 | R-SUB | 可切换内容的订阅服务：原始链接、base64、Clash YAML、sing-box JSON；具备版本A/B、空列表、损坏内容、超时、401、配额/到期响应头。 |
 | R-ROUTE | 三组能区分direct/proxy/block的受控域名/IP；直连与代理出口可区分；可观测的DNS服务；PAC浏览器测试配置。 |
 | R-LAN | 第二台实际设备，和测试机处于专用可信网段；不能用同机回环请求替代跨设备验收。 |
@@ -323,7 +323,7 @@ Stop-Transcript
 | F-N08 | 删除普通、收藏、订阅来源及当前选用节点；取消删除 | 取消无变化；确认后数据/计数一致；当前会话处置明确且无孤儿/失效系统代理；订阅下次更新重现行为按来源规则记录。 |
 | F-N09 | 断开状态与连接中分别切换节点；同节点重复点击；快速连点 | 断开/连接行为符合明示动作；模式/策略不意外覆盖；连接中验证新节点失败时恢复原可用会话；W27问题必须复验。 |
 | F-N10 | 1,000与10,000节点集，滚动至首/中/尾、过滤后操作指定项 | 虚拟列表无错行操作，选中ID准确；无冻结/长时内存累积；记录导入/过滤/滚动耗时与资源峰值，不仅截图首屏。 |
-| F-N11 | 启动参数传入分享链接及`v2rayr://import/<base64>`；应用未运行/已运行两种 | 已实现的参数入口能够导入/提示；未注册的OS协议不得伪称可从浏览器唤醒。单独记录安装器是否注册URL scheme、已有实例是否转交参数。 |
+| F-N11 | 启动参数传入分享链接及`singport://import/<base64>`；应用未运行/已运行两种 | 已实现的参数入口能够导入/提示；未注册的OS协议不得伪称可从浏览器唤醒。单独记录安装器是否注册URL scheme、已有实例是否转交参数。 |
 
 ### 12.3 协议、传输、TLS及core兼容性
 
@@ -331,22 +331,22 @@ Stop-Transcript
 
 | ID | 节点组合 | 必测结果 |
 |---|---|---|
-| F-P01 | VLESS普通TCP，sing-box自动选择及显式Xray | 两core分别真实转发；验证不同HTTP/SOCKS入口与回滚；覆盖本机已测VLESS链路在Windows的重验。 |
+| F-P01 | VLESS普通TCP（自动选择内核） | sing-box 真实转发；验证混合入口与回滚；覆盖本机已测VLESS链路在Windows的重验。 |
 | F-P02 | VLESS+TLS/Reality，含SNI、公钥、shortId、flow；各一个错误参数 | 支持组合正常；错误证书/参数失败且不接管系统代理；不依赖关闭证书校验通过。 |
-| F-P03 | VLESS xhttp、mKCP、支持的VLESS encryption参数 | 自动选择Xray；真实core与服务兼容；强制sing-box明确拒绝而非忽略参数；分别登记服务版本。 |
-| F-P04 | VMess TCP及至少一种非TCP传输 | UUID/加密参数保留；sing-box/Xray按能力成功或明确拒绝；错误身份验证不能显示成功接管。 |
+| F-P03 | VLESS xhttp、mKCP、VLESS encryption参数 | 不再支持：连接前明确拒绝（仅已移除的 Xray 支持），导入的节点仍可见，不产生内核错误。 |
+| F-P04 | VMess TCP及至少一种非TCP传输 | UUID/加密参数保留；支持组合成功，不支持组合明确拒绝；错误身份验证不能显示成功接管。 |
 | F-P05 | Trojan/Trojan-go链接，TLS、WS等声明支持组合 | 密码/SNI/传输字段一致；正确凭据成功、错误凭据失败；别名解析不等于实现了所有trojan-go专有特性。 |
 | F-P06 | Shadowsocks传统AEAD与2022、标准与base64链接编码 | 正确方法/密钥转发；2022自动选sing-box；不兼容core与未知method被拒绝；包含密钥长度负向例。 |
 | F-P07 | SOCKS5无认证/有认证，SOCKS4链接 | 分别验证实际支持能力；错误认证拒绝；SOCKS4仅解析成功不代表core兼容，按capability记录明确结果。 |
 | F-P08 | HTTP与HTTPS代理，认证/无认证，代理证书错误 | `http-proxy://`、`https-proxy://`及UI转换语义正确；证书/认证失败不假成功；记录真实HTTP CONNECT链路。 |
-| F-P09 | Hysteria2/`hy2`，含obfs/带宽等节点参数 | sing-box真实QUIC链路与UDP验证；错误密码/obfs失败；强制Xray拒绝而不吞参数。 |
+| F-P09 | Hysteria2/`hy2`，含obfs/带宽等节点参数 | sing-box真实QUIC链路与UDP验证；错误密码/obfs失败；不支持参数明确拒绝而不吞参数。 |
 | F-P10 | TUIC，UUID/password及UDP relay参数 | sing-box链路正确，TCP/UDP分开留证；不兼容core拒绝。 |
 | F-P11 | AnyTLS节点，正确与错误身份 | 自动core及TLS参数正确；真实服务转发与失败路径都有证据。 |
 | F-P12 | WireGuard/`wg`，密钥、peer、allowed IP及端点参数 | 真实支持core按能力转发；接口/路由副作用可恢复；缺资源只记阻塞，不以成功导入代替。 |
 | F-P13 | Naive/naive+https/naive+quic、chain、自定义payload | 解析、导出、执行能力分开判断；当前无受支持执行路线的组合明确拒绝，不出现“已连接”；不要求尚未实现的链式代理成功。 |
 | F-P14 | Raw、WS path/Host/early-data、gRPC serviceName、HTTPUpgrade、HTTP/H2；xhttp/mKCP/QUIC补充组合 | 按`capability.rs`各支持组合执行CONFIG与FLOW；每种传输至少一条可用及一条非法配置；不能用一种TCP通过代表所有传输。 |
 | F-P15 | IPv4、域名、IPv6服务端，端口缺省/边界，中文备注 | 支持地址正确解析连接，IPv6格式/导出不损坏；失败诊断可理解，不产生错误监听或路由回环。 |
-| F-P16 | 自动/强制sing-box/Xray/mihomo；缺失core、无执行权限/被隔离、版本不兼容 | 选择理由与实际进程一致；不能满足协议组合时拒绝；mihomo未内置应明确缺失，可在取得可信Windows内核后验证，不能用自动替换冒充强制成功。 |
+| F-P16 | 缺失core、无执行权限/被隔离、版本不兼容 | 选择理由与实际进程一致；不能满足协议组合时拒绝；缺失的内核应明确提示，不能用自动替换冒充强制成功。 |
 
 ### 12.4 连接、分流、DNS、PAC、LAN及本地转发
 
@@ -354,7 +354,7 @@ Stop-Transcript
 
 | ID | 操作/数据 | 预期与证据 |
 |---|---|---|
-| F-C01 | 干净默认配置导入→连接→真实访问→断开，sing-box/Xray分别执行 | 新用户路径完整；探测不成功不能提前接管；journal、实际端口、代理和UI一致；W03–W05提供OS部分。 |
+| F-C01 | 干净默认配置导入→连接→真实访问→断开 | 新用户路径完整；探测不成功不能提前接管；journal、实际端口、代理和UI一致；W03–W05提供OS部分。 |
 | F-C02 | 每种接入方式下切换rule/global/direct，连接中切换接入方式 | 正确重连/恢复旧设置；direct/proxy出口分辨明确，block目标确实失败；旧core/监听不残留。 |
 | F-C03 | 不可达节点、错误密码、探测URL失败、core启动即退出、API未就绪 | 正确错误码、可重试状态和诊断；不显示假成功；保留旧可用连接或清理新资源；重试后能恢复。 |
 | F-C04 | 连接与断开期间重复点击、切换节点、保存设置、关闭窗口 | 串行化操作不死锁、不双core；最终UI/OS/进程一致；失败和取消不能遗留端口/PAC。 |
@@ -369,11 +369,12 @@ Stop-Transcript
 | F-R07 | prefer_ipv4/prefer_ipv6/ipv4_only/ipv6_only，空/非法/过多DNS服务器 | 双栈结果符合所选策略，单栈不误报另一栈可用；校验错误不修改活动会话。仅后端暴露字段按12.8执行，不编造UI控件。 |
 | F-R08 | PAC资源更新成功/网络失败/损坏内容；PAC默认/自定义规则/直连与阻断 | 更新数量/错误准确、失败保留旧可用资源；使用系统PAC的浏览器验证，PAC请求失败的行为不可悄悄变成全局直连。 |
 | F-L01 | LAN默认关闭，外部设备探测监听；开启绑定指定私有IPv4 | 默认仅loopback；开启后只绑定所选可信地址，不变成0.0.0.0/所有接口；显示实际独立HTTP/SOCKS端口。 |
-| F-L02 | 第二台设备经LAN HTTP入口请求，无认证/错误认证/正确认证 | 前两者拒绝（HTTP典型407），正确凭据实际转发；sing-box与Xray分别验证；不能只测登录握手。 |
+| F-L02 | 第二台设备经LAN HTTP入口请求，无认证/错误认证/正确认证 | 前两者拒绝（HTTP典型407），正确凭据实际转发；不能只测登录握手。 |
 | F-L03 | 第二台设备经SOCKS入口，无认证/错误认证/正确认证并完成请求 | 禁止免密，正确凭据TCP转发；UDP是否支持单独实测；密码只在明确请求时显示，普通快照/日志不泄漏。 |
 | F-L04 | 断开/重连/切换节点、绑定网卡消失；旧凭据重用 | 监听及会话凭据回收；新会话凭据变化，旧凭据失效；断开后LAN不可用；错误绑定不扩大监听范围。 |
-| F-D01 | Xray Dokodemo开启，指定本地端口和受控目标端口 | TCP/UDP按实际支持分别验证转发；普通代理入口仍可用；生成Xray配置与目标一致；关闭后监听释放。 |
-| F-D02 | Dokodemo非法域名/端口、目标端口0、与混合/API冲突、强制sing-box/TUN组合 | 校验明确拒绝或报告占用；不产生半连接/孤儿；不自动把不兼容组合改成另一模式。 |
+| F-D01 | 本地端口转发开启，指定本地端口和受控目标端口 | TCP按实际支持验证转发到 override 目标；普通代理入口仍可用；生成sing-box配置与目标一致；关闭后监听释放。 |
+| F-D03 | 同一目标配置跟随分流、强制直连、强制代理三个端口 | 检查各端口出站与策略相符。在线修改为已占用端口时，保留原规则及连接。 |
+| F-D02 | 端口转发非法域名/端口、目标端口0、与混合/API冲突、强制sing-box/TUN组合 | 校验明确拒绝或报告占用；不产生半连接/孤儿；不自动把不兼容组合改成另一模式。 |
 
 TUN的TCP/UDP、双栈、DNS、UAC、helper身份、恢复记录、WeakHostSend及网络切换继续执行W21–W24；本节未重复它们不代表可跳过。
 
@@ -408,7 +409,7 @@ TUN的TCP/UDP、双栈、DNS、UAC、helper身份、恢复记录、WeakHostSend�
 | F-V07 | 两个进程争用同目录、强杀后再次打开、路径带中文/空格 | 锁有效、无SQLite损坏；锁释放与journal恢复有证据；当前真实数据目录、DB与settings路径一致。 |
 | F-V08 | 两core分别持续运行≥2小时，转发/空闲交替、20次切换及20次托盘重开 | CPU、内存、句柄、线程、文件增长有时间序列；无稳定增长泄漏/网络失效/重复进程。只执行几次短测不能写长稳PASS。 |
 | F-V09 | 日志默认级别、临时调试级别、大日志再次启动core、日志尾部读取 | 应用/core日志可定位错误；轮转到`.1`等实际策略生效，非每次连接清空；秘密不泄漏；CLI logs仅当前进程日志语义要与磁盘文件区别。 |
-| F-V10 | 检查DB payload实际scheme、运行配置/备份/日志中的测试密码，重启后凭据可用 | 当前默认可能为`v2rayr:plain:`（base64封装，不是加密）；启用`sealed-payloads`才有AES-GCM路线。记录构建feature和实际scheme，禁止把“文本搜索不到密码”当作已加密；运行配置不可作为公开证据。 |
+| F-V10 | 检查DB payload实际scheme、运行配置/备份/日志中的测试密码，重启后凭据可用 | 当前默认可能为`singport:plain:`（base64封装，不是加密）；启用`sealed-payloads`才有AES-GCM路线。记录构建feature和实际scheme，禁止把“文本搜索不到密码”当作已加密；运行配置不可作为公开证据。 |
 | F-V11 | 仅在副本中测试缺失/损坏secrets、权限异常、跨账户复制数据 | 不无提示丢失原数据或假恢复；正确凭据重启可用；密钥重新生成但旧payload不可读需记录失败，不假设已实现DPAPI/跨用户密钥迁移；默认明文封装与加密构建分别报告。 |
 
 ### 12.7 本地备份、WebDAV、内核维护及应用更新
@@ -424,7 +425,7 @@ TUN的TCP/UDP、双栈、DNS、UAC、helper身份、恢复记录、WeakHostSend�
 | F-K01 | 查询核心状态/版本/路径，自动发现内置和用户目录core | Windows `.exe`及实际架构识别正确，路径/版本准确；未知/坏二进制不会被报成可用；UI状态与真实进程一致。 |
 | F-K02 | 缺core连接→错误处安装→重试；设置页安装/重新探测 | 成功下载经摘要校验后可连接；取消/网络失败保留已有可用版本；不因成功下载但未执行而报告可用。 |
 | F-K03 | 默认受信下载、自定义URL无摘要/错误摘要/正确摘要，损坏包、磁盘不可写 | 校验失败拒绝执行/覆盖旧core；自定义来源必须满足实现要求；Windows地理数据/许可文件齐全。仅在专用快照运行受信测试包。 |
-| F-K04 | 内置与自定义core优先级、升级后路径、Windows Defender隔离文件 | 显示实际选中路径；不可执行提供诊断；不关闭Defender绕过；mihomo按真实供应渠道/能力验证。 |
+| F-K04 | 内置与自定义core优先级、升级后路径、Windows Defender隔离文件 | 显示实际选中路径；不可执行提供诊断；不关闭Defender绕过。 |
 | F-U01 | 无更新配置、已最新、有效新版本、检查超时/服务错误 | 无配置时按UI隐藏/明确不可用；不误报最新版；检查不自动安装；失败不破坏连接。 |
 | F-U02 | 用户取消/确认安装，分别连接中与断开时 | 取消不安装；确认后先断开恢复网络再运行安装器；重启后版本/数据/设置正确；安装需要的UAC由用户授权。 |
 | F-U03 | 错误签名/篡改包、清单与目标版本不一致、旧版本/同版本、下载中断 | 受信链和版本绑定生效，拒绝不可验证包；失败保留旧可启动版本和数据；缺R-UPDATE则BLOCKED。 |
@@ -438,17 +439,17 @@ TUN的TCP/UDP、双栈、DNS、UAC、helper身份、恢复记录、WeakHostSend�
 WebDAV CLI模板（在专用CLI数据目录执行，密码由环境注入，完成后清除）：
 
 ```powershell
-$CliRoot = Join-Path $env:LOCALAPPDATA "v2rayR-QA\cli-$Stamp"
+$CliRoot = Join-Path $env:LOCALAPPDATA "Singport-QA\cli-$Stamp"
 New-Item -ItemType Directory -Force $CliRoot | Out-Null
 & $CliExe --home $CliRoot backup export (Join-Path $Evidence 'preferences.json')
 & $CliExe --home $CliRoot backup import (Join-Path $Evidence 'preferences.json')
 # 确认预览后才应用
 & $CliExe --home $CliRoot backup import (Join-Path $Evidence 'preferences.json') --apply
 # 用受控HTTPS端点替换示例；真实密码不要写进命令行或报告
-$env:V2RAYR_WEBDAV_PASSWORD = '<测试凭据，通过本机安全方式注入>'
+$env:SINGPORT_WEBDAV_PASSWORD = '<测试凭据，通过本机安全方式注入>'
 & $CliExe --home $CliRoot backup push (Join-Path $Evidence 'preferences.json') 'https://受控服务/qa.json' --username qa
 & $CliExe --home $CliRoot backup pull 'https://受控服务/qa.json' (Join-Path $Evidence 'downloaded-new.json') --username qa
-Remove-Item Env:V2RAYR_WEBDAV_PASSWORD
+Remove-Item Env:SINGPORT_WEBDAV_PASSWORD
 ```
 
 `$CliRoot`是独立CLI测试目录，12.9继续使用；示例域名不是可用测试服务。`backup pull`目标必须不存在；不要用同一文件覆盖源证据。ETag覆盖使用CLI的`--if-match`，从R-DAV实际响应获取强ETag，不能手写一个猜测值。
@@ -465,12 +466,12 @@ Remove-Item Env:V2RAYR_WEBDAV_PASSWORD
 |---|---|---|
 | S01 | startup：launchAtLogin、startMinimized、closeToTray、showTrayIcon、singleInstance、connectOnLaunch | 注册/移除当前用户Run项；真实登录/启动最小化；有无托盘时关闭行为；单实例；自动连接及失败提示。UI只提供其中部分字段，未消费字段需如实记录。 |
 | S02 | inbound：mixedPort | 0自动、1024与65535合法、1/1023及越界拒绝；固定与自动冲突策略；显示实际端口与HTTP/SOCKS差异。 |
-| S03 | inbound：dokodemoListenPort、dokodemoAddress、dokodemoTargetPort | 0关闭；本地1024–65535、有效目标域名/IP与非零目标端口；不合法组合拒绝，关联F-D01/F-D02。 |
-| S04 | inbound：allowLan、lanBind、bypassLocal、bypassExtra、tunEnabled | 私网绑定和LAN认证；绕过开关/额外域名IP真实生效；TUN开关与实际接入语义核对，不只检查布尔字段；失效网卡无监听扩张。 |
+| S03 | 规则 → 高级设置 → 端口转发 | 默认关闭。开启后可添加或删除多条规则，关闭保留规则。旧单条规则迁移为跟随分流。验证本地端口 1024–65535、目标端口 1–65535 和合法主机名。 |
+| S04 | inbound：allowLan、lanBind、bypassLocal（局域网直连）、tunEnabled | 私网绑定和LAN认证；开关开启时私网目标直连、关闭后经节点（规则与全局策略一致）；TUN开关与实际接入语义核对，不只检查布尔字段；失效网卡无监听扩张。 |
 | S05 | routing：policy、ruleSetEnabled、blockAds、dnsStrategy、dnsServers、fakeIp | 三策略、规则/广告开关、四DNS策略；DNS最多8行；FakeIP仅支持路线才能生效，不支持须拒绝/明示，不能假装Windows所有模式都支持。 |
 | S06 | subscription：intervalHours、updateOnStart、concurrency、timeoutSecs、userAgent、keepRemovedNodes | 周期1–168小时，并发1–16，超时1–120秒；0与上限+1拒绝；启动拉取、UA、删除保留策略真实可观测。 |
 | S07 | appearance：theme、language、compact、reduceMotion | 枚举合法/非法、跟随系统、即时表现/保存语义、重启与WebView重建后恢复，关联F-UI04。 |
-| S08 | advanced：coreOverride、logLevel、tunMtu、sniffing、tcpFastOpen、muxEnabled、muxConcurrency | core能力拒绝/选择；日志级别真实输出；MTU1280–9000、mux并发1–256；嗅探/TFO/Mux按core和协议的配置与实际行为验证，不承诺各组合都支持。 |
+| S08 | advanced：logLevel、tunMtu、sniffing、tcpFastOpen、muxEnabled、muxConcurrency | 日志级别真实输出；MTU1280–9000、mux并发1–256；嗅探/TFO/Mux按内核和协议的配置与实际行为验证，不承诺各组合都支持。旧的 `coreOverride` 键在设置迁移（schema 3 → 4）中被删除。 |
 | S09 | 设置通用：revision、schema、草稿/保存/撤销/分组隔离/搜索/重置 | 晚到响应不能覆盖新revision；搜索只筛选不改值；取消/撤销不写磁盘；分组保存不带入别组草稿；reset恢复默认且保留范围明确；旧/损坏/未来schema见F-V06。 |
 
 本节字段来自`crates/ipc/src/settings.rs`。执行时对该结构再次枚举；如分支新增字段，追加结果行，不把当前表当永远不变的白名单。设置重置必须在可还原副本操作，核对节点、订阅、规则和凭据是否按实际语义保留，不能默认“重置=清空所有数据”。
@@ -480,7 +481,7 @@ Remove-Item Env:V2RAYR_WEBDAV_PASSWORD
 CLI与桌面分别验收。CLI`connect`是连通自检后自动断开，持久连接用`run`；`disconnect`不是跨进程控制桌面会话的远程API。不得同时对同一目录运行CLI和桌面，否则单实例锁拒绝属于正确行为。
 
 ```powershell
-$CliRoot = Join-Path $env:LOCALAPPDATA "v2rayR-QA\cli-$Stamp"
+$CliRoot = Join-Path $env:LOCALAPPDATA "Singport-QA\cli-$Stamp"
 New-Item -ItemType Directory -Force $CliRoot | Out-Null
 & $CliExe --help
 & $CliExe --home $CliRoot paths
@@ -493,7 +494,7 @@ New-Item -ItemType Directory -Force $CliRoot | Out-Null
 | F-Q01 | help/version、status、paths、cores、logs；默认目录/env/--home分别执行 | 参数/退出码/路径明确；结构化输出仅在实现支持命令上验证JSON，不假设全局--json使所有命令输出自动JSON化；版本与真实文件一致。 |
 | F-Q02 | import：内联链接、UTF-8文件、stdin `-`；nodes；export→再import | UTF-8/Windows换行/路径含空格正常；导入数量/去重/错误与桌面同源；无秘密误泄漏。 |
 | F-Q03 | sub list/add/update指定ID/update全部/remove；非法ID/坏URL | 完整管理链路、退出码与数据正确；更新失败保留旧节点；CLI支持参数以--help为准，不编造edit/enable命令。 |
-| F-Q04 | install sing-box/xray/mihomo，默认与--url/--sha256；cores重新探测 | 真实Windows二进制/摘要/版本可用；下载错误不执行坏文件；与F-K02/F-K03分别留CLI证据。 |
+| F-Q04 | install sing-box（默认与--url/--sha256）；cores重新探测 | 真实Windows二进制/摘要/版本可用；下载错误不执行坏文件；与F-K02/F-K03分别留CLI证据。 |
 | F-Q05 | connect节点名/UUID；名字无匹配/多匹配；--mode manual/system-proxy/tun及策略 | connect成功后真实停止core、恢复接管；错误非零且诊断明确；多匹配不随便挑一个；PAC不是当前CLI mode。 |
 | F-Q06 | run manual及system-proxy，另测TUN；Ctrl+C、关闭控制台、主PID强杀；单独disconnect | 持久会话真实转发，退出恢复；W10/W16并入此项；单独disconnect只处理本进程/恢复记录语义，不假称控制另一个正在运行会话。 |
 | F-Q07 | test全量/单节点；pac-update；backup export/import/pull/push | 真实行为及失败码分别核对；TCP延迟非吞吐；PAC更新资源不等于开启PAC接管；备份/WebDAV复用F-B01–F-B06但CLI另出结果。 |
