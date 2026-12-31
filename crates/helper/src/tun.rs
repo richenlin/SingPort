@@ -21,7 +21,7 @@ mod macos_dns;
 /// fixed infrastructure exceptions, plus the private ranges while the LAN
 /// switch is on. The tables come from the domain crate so the kernel emitter
 /// and the TUN bridge cannot drift apart.
-fn route_exclude_address(request: &TunRequest) -> Vec<String> {
+fn route_exclude_address(request: &TunRequest, peers: &[String]) -> Vec<String> {
     let mut exclude = vec![format!("{}/32", request.upstream)];
     exclude.extend(
         singport_domain::FIXED_DIRECT_CIDRS
@@ -34,11 +34,26 @@ fn route_exclude_address(request: &TunRequest) -> Vec<String> {
                 .iter()
                 .map(|cidr| (*cidr).to_owned()),
         );
+        // LAN_DIRECT_CIDRS already includes the Tailscale IPv6 ULA.
+        for peer in peers {
+            if !peer.contains(':') && peer != &exclude[0] {
+                exclude.push(peer.clone());
+            }
+        }
     }
     exclude
 }
 
 pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
+    let peers = if request.lan_direct {
+        singport_platform::tun::tailscale_routes()
+    } else {
+        Vec::new()
+    };
+    bridge_with_routes(request, &peers)
+}
+
+fn bridge_with_routes(request: &TunRequest, peers: &[String]) -> serde_json::Value {
     let config = serde_json::json!({
         "log": {"disabled": true},
         "dns": {"servers": [{"type":"https","tag":"remote","server":"1.1.1.1","detour":"bridge"}],"final":"remote"},
@@ -47,7 +62,7 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
             "address": [ADDRESS, format!("{ADDRESS_V6}/126")],
             "mtu": 1500, "auto_route": true,
             "stack": "system",
-            "route_exclude_address": route_exclude_address(request)
+            "route_exclude_address": route_exclude_address(request, peers)
         }],
         "outbounds": [{"type":"socks","tag":"bridge","server":"127.0.0.1","server_port":request.socks_port}],
         "route": {"rules":[
@@ -112,6 +127,19 @@ pub fn bridge_config(request: &TunRequest) -> serde_json::Value {
         config["route"]["auto_detect_interface"] = serde_json::json!(true);
         config["route"]["default_domain_resolver"] = serde_json::json!("remote");
         config["route"]["final"] = serde_json::json!("direct");
+        // Defensive fallback if a packet still reaches the rule gateway.
+        // The global gateway passes such traffic to the user core instead.
+        if request.lan_direct && !peers.is_empty() {
+            config["outbounds"].as_array_mut().unwrap().push(serde_json::json!({
+                "type":"direct","tag":"tailscale-direct","bind_interface":singport_domain::TAILSCALE_INTERFACE
+            }));
+            config["route"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "ip_cidr":peers,"outbound":"tailscale-direct"
+                }));
+        }
         let route = config["route"]["rules"]
             .as_array_mut()
             .expect("fixed route rules");
@@ -595,6 +623,45 @@ mod tests {
     }
 
     #[test]
+    fn tailnet_exclusions_follow_lan_policy_in_both_gateway_modes() {
+        let peers = [
+            "100.127.127.77/32".to_owned(),
+            "fd7a:115c:a1e0::/48".to_owned(),
+        ];
+        for rules in [None, Some(vec![])] {
+            for lan_direct in [true, false] {
+                let request = TunRequest {
+                    doh: None,
+                    socks_port: 10808,
+                    bridge_password: None,
+                    upstream: "192.0.2.99".parse().unwrap(),
+                    rules: rules.clone(),
+                    lan_direct,
+                };
+                let config = bridge_with_routes(&request, &peers);
+                let excluded = config["inbounds"][0]["route_exclude_address"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(excluded.iter().any(|p| p == &peers[0]), lan_direct);
+                assert!(!excluded.iter().any(|p| p == "100.64.0.0/10"));
+                let bound = config["outbounds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["bind_interface"] == "Tailscale");
+                assert_eq!(bound, lan_direct && rules.is_some());
+                if bound {
+                    assert_eq!(config["route"]["auto_detect_interface"], true);
+                    assert_eq!(
+                        config["route"]["rules"].as_array().unwrap().last().unwrap()["ip_cidr"],
+                        serde_json::json!(peers)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn lan_direct_switch_controls_the_private_route_exclusions() {
         let mut request = TunRequest {
             doh: None,
@@ -694,6 +761,77 @@ mod tests {
         assert!(request.validate().is_err());
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires SINGPORT_TEST_SING_BOX and SINGPORT_TEST_TAILSCALE_HTTP (ip:port)"]
+    async fn tailnet_gateway_forwards_without_installing_tun_routes() {
+        use singport_engine::{KernelProcess, LaunchSpec};
+        use singport_platform::tun::{TunRule, TunRuleAction, TunRuleTarget};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let addr: std::net::SocketAddrV4 = std::env::var("SINGPORT_TEST_TAILSCALE_HTTP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let core = std::path::PathBuf::from(std::env::var_os("SINGPORT_TEST_SING_BOX").unwrap());
+        let mut config = bridge_config(&TunRequest {
+            doh: None,
+            socks_port: 10808,
+            bridge_password: Some("a".repeat(32)),
+            upstream: "192.0.2.99".parse().unwrap(),
+            lan_direct: true,
+            rules: Some(vec![TunRule {
+                applications: vec![],
+                process_names: vec![],
+                target: TunRuleTarget::Any,
+                action: TunRuleAction::Block,
+            }]),
+        });
+        assert!(
+            config["inbounds"][0]["route_exclude_address"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(format!("{}/32", addr.ip())))
+        );
+        // Exercise the real gateway rules and sockets without changing OS routes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        config["inbounds"] = serde_json::json!([{
+            "type":"mixed","tag":"tun","listen":"127.0.0.1","listen_port":port
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+        drop(listener);
+        let mut child = KernelProcess::launch(&LaunchSpec::new(
+            singport_domain::CoreKind::SingBox,
+            &core,
+            vec!["run".into(), "-c".into(), path.display().to_string()],
+            dir.path().join("gateway.log"),
+        ))
+        .await
+        .unwrap();
+        child
+            .wait_ready(port, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+            stream
+                .write_all(
+                    format!(
+                        "GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            tokio::io::BufReader::new(stream).lines().next_line().await
+        })
+        .await;
+        child.stop(Duration::from_secs(5)).await.unwrap();
+        let status = response.unwrap().unwrap().unwrap();
+        assert_eq!(status.split_whitespace().nth(1), Some("200"));
+    }
+
     #[test]
     #[ignore = "set SINGPORT_TEST_SING_BOX to a real local sing-box executable"]
     fn installed_sing_box_accepts_the_generated_bridge_config() {
@@ -706,6 +844,16 @@ mod tests {
             rules: None,
             lan_direct: true,
         };
+        #[cfg(windows)]
+        let requests = vec![
+            request.clone(),
+            TunRequest {
+                rules: Some(vec![]),
+                bridge_password: Some("a".repeat(32)),
+                ..request
+            },
+        ];
+        #[cfg(not(windows))]
         let requests = vec![request];
         #[cfg(target_os = "macos")]
         let requests = {
