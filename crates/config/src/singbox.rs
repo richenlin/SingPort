@@ -115,6 +115,11 @@ pub fn emit(plan: &SessionPlan) -> Result<EmittedConfig, ConfigError> {
     } else {
         root.insert("outbounds".into(), outbounds(plan)?);
     }
+    if use_tailscale(plan) {
+        root.get_mut("outbounds").unwrap().as_array_mut().unwrap().push(json!({
+            "type":"direct","tag":"tailscale-direct","bind_interface":singport_domain::TAILSCALE_INTERFACE
+        }));
+    }
     root.insert("route".into(), route(plan));
     root.insert(
         "experimental".into(),
@@ -532,6 +537,10 @@ fn transport(transport: &Transport) -> Option<Value> {
     Some(value)
 }
 
+fn use_tailscale(plan: &SessionPlan) -> bool {
+    plan.external_tun && plan.lan_direct && !plan.tailscale_routes.is_empty()
+}
+
 fn route(plan: &SessionPlan) -> Value {
     let final_tag = match plan.policy {
         RoutingMode::Global => PROXY_TAG,
@@ -553,6 +562,10 @@ fn route(plan: &SessionPlan) -> Value {
             ForwardPolicy::Proxy => PROXY_TAG,
             ForwardPolicy::Direct => "direct",
         };
+        if outbound == "direct" && use_tailscale(plan) {
+            rules.push(json!({"inbound":[format!("forward-{}", rule.listen_port)],
+                "ip_cidr":plan.tailscale_routes,"outbound":"tailscale-direct"}));
+        }
         rules
             .push(json!({"inbound":[format!("forward-{}", rule.listen_port)],"outbound":outbound}));
     }
@@ -571,6 +584,11 @@ fn route(plan: &SessionPlan) -> Value {
     // Infrastructure exceptions come first in every policy that can send
     // traffic to the node. Ahead of custom rules on purpose: a user rule
     // cannot send these ranges through the node unless "LAN direct" is off.
+    // Before generic LAN direct (which includes IPv6 ULA): auto-detection
+    // pins ordinary direct sockets to the physical adapter during TUN.
+    if use_tailscale(plan) {
+        rules.push(json!({"ip_cidr":plan.tailscale_routes, "outbound":"tailscale-direct"}));
+    }
     for (cidrs, outbound) in plan.infrastructure_rules() {
         rules.push(json!({"ip_cidr": cidrs, "outbound": outbound}));
     }
@@ -745,6 +763,7 @@ mod tests {
             },
             tun: None,
             external_tun: false,
+            tailscale_routes: vec![],
             policy: RoutingMode::Rule,
             dns: Default::default(),
             rules: Vec::new(),
@@ -1022,6 +1041,46 @@ mod tests {
         for policy in [RoutingMode::Global, RoutingMode::Rule] {
             p.policy = policy;
             assert_eq!(emitted(&p)["route"]["auto_detect_interface"], true);
+        }
+    }
+
+    #[test]
+    fn tailnet_binding_precedes_lan_but_never_reclassifies_bridge_or_probe() {
+        let mut p = plan(vless_ws());
+        p.inbound.bridge = Some((10814, "a".repeat(32)));
+        p.inbound.probe = Some((10815, "b".repeat(32)));
+        p.tailscale_routes = vec!["100.127.127.77/32".into(), "fd7a:115c:a1e0::/48".into()];
+        for policy in [RoutingMode::Global, RoutingMode::Rule] {
+            p.policy = policy;
+            for (external, lan) in [(true, true), (true, false), (false, true)] {
+                p.external_tun = external;
+                p.lan_direct = lan;
+                let value = emitted(&p);
+                let rules = value["route"]["rules"].as_array().unwrap();
+                let bound = value["outbounds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["tag"] == "tailscale-direct");
+                let index = rules
+                    .iter()
+                    .position(|r| r["outbound"] == "tailscale-direct");
+                assert_eq!(bound.is_some(), external && lan);
+                assert_eq!(index.is_some(), external && lan);
+                if let Some(index) = index {
+                    assert_eq!(value["route"]["auto_detect_interface"], true);
+                    assert_eq!(bound.unwrap()["bind_interface"], "Tailscale");
+                    assert_eq!(rules[index]["ip_cidr"], json!(p.tailscale_routes));
+                    for tag in ["probe-in", "tun-bridge-in"] {
+                        assert!(rules[..index].iter().any(|r| r["inbound"] == json!([tag]) && r["outbound"] == PROXY_TAG));
+                    }
+                    assert!(
+                        rules[index + 1..]
+                            .iter()
+                            .any(|r| r["ip_cidr"] == json!(singport_domain::LAN_DIRECT_CIDRS))
+                    );
+                }
+            }
         }
     }
 

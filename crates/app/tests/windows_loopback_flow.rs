@@ -734,6 +734,7 @@ async fn authenticated_gateway_and_user_inbound_make_one_decision_each() {
         policy: RoutingMode::Rule,
         tun: None,
         external_tun: true,
+        tailscale_routes: singport_platform::tun::tailscale_routes(),
         dns: Default::default(),
         rules: vec![
             CustomRule {
@@ -787,6 +788,25 @@ async fn authenticated_gateway_and_user_inbound_make_one_decision_each() {
         .wait_ready(mixed, Duration::from_secs(10))
         .await
         .unwrap();
+    if let Ok(peer) = std::env::var("SINGPORT_TEST_TAILSCALE_HTTP") {
+        let addr: std::net::SocketAddrV4 = peer.parse().unwrap();
+        assert!(plan.tailscale_routes.contains(&format!("{}/32", addr.ip())));
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{mixed}")).unwrap())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
     let url = "http://blocked.test/marker";
     assert!(from_test_process(mixed, url).await.starts_with("NEITHER"));
     assert!(

@@ -27,6 +27,7 @@ fn plan(policy: RoutingMode) -> SessionPlan {
         },
         tun: None,
         external_tun: false,
+        tailscale_routes: vec![],
         policy,
         dns: DnsPlan::default(),
         rules: vec![

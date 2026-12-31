@@ -169,6 +169,8 @@ pub struct SessionPlan {
     pub tun: Option<TunPlan>,
     /// A separate helper can own the TUN routes even when this core has no TUN inbound.
     pub external_tun: bool,
+    /// Windows Tailscale routes observed before the external gateway starts.
+    pub tailscale_routes: Vec<String>,
     pub policy: RoutingMode,
     pub dns: DnsPlan,
     pub rules: Vec<CustomRule>,

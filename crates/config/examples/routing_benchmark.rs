@@ -43,6 +43,7 @@ fn main() {
             },
             tun: None,
             external_tun: false,
+            tailscale_routes: vec![],
             policy: RoutingMode::Rule,
             dns: DnsPlan::default(),
             rules,

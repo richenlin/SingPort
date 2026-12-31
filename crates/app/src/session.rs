@@ -784,6 +784,11 @@ impl App {
             },
             tun: None,
             external_tun: tun_request.is_some(),
+            tailscale_routes: if tun_request.as_ref().is_some_and(|r| r.lan_direct) {
+                singport_platform::tun::tailscale_routes()
+            } else {
+                Vec::new()
+            },
             policy: match actual_policy {
                 RoutingPolicy::Rule => RoutingMode::Rule,
                 RoutingPolicy::Global => RoutingMode::Global,
@@ -811,6 +816,12 @@ impl App {
             data_dir: self.paths().data_dir().display().to_string(),
         };
 
+        if !plan.tailscale_routes.is_empty() {
+            routing_warnings.push(
+                "局域网直连已开启，TUN 将绕过 Tailscale 节点。Tailscale 路由变化后请重新连接。"
+                    .into(),
+            );
+        }
         let emitted = emit(&plan).map_err(error::from_config)?;
         let checked_config = self.check_candidate(core, &program, &emitted.body).await?;
         Ok(PreparedSession {
