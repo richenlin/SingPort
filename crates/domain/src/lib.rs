@@ -43,6 +43,9 @@ pub const PROFILE_PAYLOAD_VERSION: u32 = 1;
 /// kernel route exceptions and the TUN bridge so the set cannot drift.
 pub const FIXED_DIRECT_CIDRS: &[&str] = &["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"];
 
+/// Windows interface used for peer routes and explicitly bound direct dials.
+pub const TAILSCALE_INTERFACE: &str = "Tailscale";
+
 /// Private networks kept direct by the "LAN direct" switch.
 pub const LAN_DIRECT_CIDRS: &[&str] =
     &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];

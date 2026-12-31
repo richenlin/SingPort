@@ -23,6 +23,19 @@ pub const ADDRESS_V6: &str = "fd5b:67f3:2a9c::1";
 pub const MAC_DNS_ADDRESS: &str = "198.18.0.53";
 #[cfg(windows)]
 pub mod windows;
+/// Snapshot at connect time. The elevated helper reads its own table, never
+/// accepting arbitrary route exclusions or interface names over IPC.
+pub fn tailscale_routes() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows::tailscale::routes()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 pub const INTERFACE: &str = "singport-tun0";
 pub const ROUTE_TABLE: u32 = 18622;
 pub const RULE_INDEX: u32 = 18622;

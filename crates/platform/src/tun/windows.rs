@@ -5,6 +5,7 @@ use std::io;
 
 mod install;
 mod recovery;
+pub(super) mod tailscale;
 pub use install::validate_install;
 pub use recovery::{capture_network, recovery_pending, restore_network};
 use std::os::windows::fs::MetadataExt;
