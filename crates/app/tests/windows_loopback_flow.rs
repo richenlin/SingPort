@@ -255,8 +255,23 @@ async fn first_rule_connection_retries_then_applies_and_reuses_pac_without_user_
                     .unwrap(),
             )
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.core_config("sing-box")).unwrap()).unwrap();
+        assert_eq!(config["route"]["auto_detect_interface"], false);
+        // Optional live check through the same listener. A real Tailscale
+        // HTTP endpoint must return 200, unlike the mock proxy's 204.
+        if let Ok(peer) = std::env::var("SINGPORT_TEST_TAILSCALE_HTTP") {
+            let addr: std::net::SocketAddrV4 = peer.parse().unwrap();
+            assert_eq!(
+                u32::from(*addr.ip()) >> 22,
+                u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) >> 22
+            );
+            let response = client.get(format!("http://{addr}/")).send().await.unwrap();
+            assert_eq!(response.status(), 200, "Tailscale direct route");
+        }
         let mut hosts = vec!["www.google.com", "www.google.com.hk"];
         if index > 0 {
             hosts.push("download-only.invalid");
@@ -605,6 +620,8 @@ async fn windows_loopback_vless_flows_through_sing_box() {
     // A failed native check must leave the process, ports and config intact.
     let config = paths.core_config("sing-box");
     let before = std::fs::read(&config).unwrap();
+    let manual: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(manual["route"]["auto_detect_interface"], false);
     std::fs::create_dir_all(paths.rule_sets_dir()).unwrap();
     std::fs::write(paths.rule_sets_dir().join("geoip-invalid.srs"), b"invalid").unwrap();
     let invalid = app.add_rule("geo-ip", "invalid", "block").unwrap()[0].id;
@@ -716,6 +733,7 @@ async fn authenticated_gateway_and_user_inbound_make_one_decision_each() {
         },
         policy: RoutingMode::Rule,
         tun: None,
+        external_tun: true,
         dns: Default::default(),
         rules: vec![
             CustomRule {

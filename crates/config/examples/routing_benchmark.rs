@@ -42,6 +42,7 @@ fn main() {
                 secret: "local-benchmark".into(),
             },
             tun: None,
+            external_tun: false,
             policy: RoutingMode::Rule,
             dns: DnsPlan::default(),
             rules,

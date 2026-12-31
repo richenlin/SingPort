@@ -26,6 +26,7 @@ fn plan(policy: RoutingMode) -> SessionPlan {
             secret: "test".into(),
         },
         tun: None,
+        external_tun: false,
         policy,
         dns: DnsPlan::default(),
         rules: vec![

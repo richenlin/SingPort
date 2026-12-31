@@ -167,6 +167,8 @@ pub struct SessionPlan {
     pub inbound: InboundPlan,
     pub api: ApiPlan,
     pub tun: Option<TunPlan>,
+    /// A separate helper can own the TUN routes even when this core has no TUN inbound.
+    pub external_tun: bool,
     pub policy: RoutingMode,
     pub dns: DnsPlan,
     pub rules: Vec<CustomRule>,

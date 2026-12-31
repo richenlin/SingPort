@@ -650,7 +650,12 @@ fn route(plan: &SessionPlan) -> Value {
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback()));
-    route.insert("auto_detect_interface".into(), json!(!loopback_peer));
+    // Windows binds direct connections to the default physical adapter when
+    // auto-detection is enabled. Leave interface selection to the OS outside
+    // TUN so more-specific routes (e.g. Tailscale /32s) remain reachable.
+    let protect_tun = plan.tun.is_some() || plan.external_tun;
+    let auto_detect = !loopback_peer && (!cfg!(windows) || protect_tun);
+    route.insert("auto_detect_interface".into(), json!(auto_detect));
     Value::Object(route)
 }
 
@@ -739,6 +744,7 @@ mod tests {
                 secret: "s3cret".into(),
             },
             tun: None,
+            external_tun: false,
             policy: RoutingMode::Rule,
             dns: Default::default(),
             rules: Vec::new(),
@@ -994,6 +1000,31 @@ mod tests {
         assert_eq!(value["experimental"]["clash_api"]["secret"], "s3cret");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_os_routes_except_when_tun_can_capture_the_core() {
+        let mut p = plan(vless_ws());
+        for policy in [RoutingMode::Rule, RoutingMode::Global, RoutingMode::Direct] {
+            p.policy = policy;
+            let config = emitted(&p);
+            assert_eq!(config["route"]["auto_detect_interface"], false);
+            assert_eq!(
+                config["route"]["final"],
+                if policy == RoutingMode::Global {
+                    PROXY_TAG
+                } else {
+                    "direct"
+                }
+            );
+        }
+        // A global helper has no bridge listener; it still needs loop protection.
+        p.external_tun = true;
+        for policy in [RoutingMode::Global, RoutingMode::Rule] {
+            p.policy = policy;
+            assert_eq!(emitted(&p)["route"]["auto_detect_interface"], true);
+        }
+    }
+
     #[test]
     fn tun_adds_a_tun_inbound() {
         let mut plan = plan(vless_ws());
@@ -1002,6 +1033,7 @@ mod tests {
             interface: "utun9".into(),
         });
         let value = emitted(&plan);
+        assert_eq!(value["route"]["auto_detect_interface"], true);
         assert_eq!(value["inbounds"][1]["type"], "tun");
         assert_eq!(value["inbounds"][1]["mtu"], 1500);
         assert_eq!(value["inbounds"].as_array().expect("array").len(), 2);

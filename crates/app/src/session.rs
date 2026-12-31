@@ -783,6 +783,7 @@ impl App {
                 secret: new_secret(),
             },
             tun: None,
+            external_tun: tun_request.is_some(),
             policy: match actual_policy {
                 RoutingPolicy::Rule => RoutingMode::Rule,
                 RoutingPolicy::Global => RoutingMode::Global,
