@@ -29,6 +29,73 @@ fn check_idle() {
     assert!(tun::network_cleared());
 }
 
+/// Use an existing local sing-box listener so the installed gateway has a
+/// working upstream throughout the test. Never use the system proxy for the
+/// peer probe: it would mask a broken native route.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "takes over Windows routes via UAC; requires live SOCKS, upstream IP and Tailscale peer"]
+async fn windows_tailscale_peer_stays_reachable_during_tun() {
+    let _guard = NETWORK.lock().await;
+    check_idle();
+    let addr: std::net::SocketAddrV4 = std::env::var("SINGPORT_TEST_TAILSCALE_HTTP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let prefix = format!("{}/32", addr.ip());
+    assert!(tun::tailscale_routes().contains(&prefix));
+    let request = tun::TunRequest {
+        doh: None,
+        socks_port: std::env::var("SINGPORT_TEST_SOCKS_PORT")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        bridge_password: None,
+        upstream: std::env::var("SINGPORT_TEST_UPSTREAM")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        rules: None,
+        lan_direct: true,
+    };
+    assert_ne!(request.upstream, *addr.ip());
+    tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, request.socks_port))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .unwrap();
+    let probe = || async {
+        let response = client.get(format!("http://{addr}/")).send().await?;
+        Ok::<_, reqwest::Error>((response.status().as_u16(), response.remote_addr()))
+    };
+    let expected = (200, Some(std::net::SocketAddr::V4(addr)));
+    assert_eq!(probe().await.unwrap(), expected);
+    let proxy = singport_platform::proxy::system_proxy();
+    let before = proxy.capture().unwrap();
+    let mut lease = tun::TunLease::launch_windows(&request).await.unwrap();
+    if let Err(error) = lease.wait_windows_ready(&request).await {
+        let stopped = lease.stop().await;
+        panic!("TUN startup failed: {error}; cleanup: {stopped:?}");
+    }
+    let ready = tun::windows::interface_ready();
+    let peer_route = tun::tailscale_routes().contains(&prefix);
+    let first = probe().await;
+    let second = probe().await;
+    let alive = !lease.exited();
+    lease.stop().await.unwrap();
+    check_idle();
+    assert_eq!(proxy.capture().unwrap(), before);
+    assert_eq!(probe().await.unwrap(), expected);
+    assert!(ready && peer_route && alive);
+    assert_eq!(first.unwrap(), expected);
+    assert_eq!(second.unwrap(), expected);
+}
+
 // Run the lease owner in its own process. Terminating that process must close
 // the authenticated pipe even though neither disconnect nor Drop can run.
 #[cfg(windows)]
